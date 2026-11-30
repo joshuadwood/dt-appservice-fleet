@@ -239,6 +239,8 @@ def sidecar_readiness(app, sidecar_name=DEFAULT_SIDECAR_NAME, tech_map=None):
 
     # conversion-risk inputs (used by _conversion_risks / the convert preflight)
     r["websites_port"] = settings.get("WEBSITES_PORT") or ""
+    # Auto-detect the container port so a fleet doesn't need per-app log archaeology.
+    r["target_port"], r["target_port_source"] = detect_target_port(app, settings)
     r["registry_private"] = bool(settings.get("DOCKER_REGISTRY_SERVER_USERNAME")
                                  or str(cfg.get("acrUseManagedIdentityCreds", "")).lower() == "true")
     r["sku_small"] = r["sku_tier"].lower() in ("basic",)
@@ -251,6 +253,53 @@ def sidecar_readiness(app, sidecar_name=DEFAULT_SIDECAR_NAME, tech_map=None):
     return r
 
 
+_PORT_LOG_PATTERNS = [
+    # App Service logs its OWN port detection when it starts a legacy DOCKER| container:
+    #   "docker run -d -p 4567:8080 --name ..."      -> container port is the 2nd number
+    re.compile(r"docker run\b[^\n]*?-p\s+\d+:(\d{2,5})\b"),
+    #   "docker run -d --expose=8080 ..."
+    re.compile(r"--expose=(\d{2,5})\b"),
+    #   "Initiating warmup request to container ... on port 8080"
+    re.compile(r"warmup request[^\n]*?\bport\s+(\d{2,5})\b", re.IGNORECASE),
+    #   "Container ... is listening on port 8080"
+    re.compile(r"listening (?:on|at)[^\n]*?port\s+(\d{2,5})\b", re.IGNORECASE),
+]
+
+
+def detect_target_port(app, settings):
+    """Determine the container's listening port without asking the operator.
+    Returns (port_str, source) — source in {websites_port, container_log, ""}.
+
+    Order:
+      1. WEBSITES_PORT app setting (authoritative when the owner set it)
+      2. Parse the platform's own detection out of the container docker log (the
+         `docker run -p <host>:<container>` line) — this is what App Service itself
+         resolved for the legacy DOCKER| app, so it's the ground truth.
+    Returns ("", "") when neither is available (the caller then blocks or uses a default).
+    """
+    wp = (settings or {}).get("WEBSITES_PORT")
+    if wp and str(wp).strip().isdigit():
+        return str(wp).strip(), "websites_port"
+    # container log via Kudu (best-effort: unavailable when SCM is IP-restricted)
+    try:
+        listing = core.kudu_get(app, "LogFiles/")
+        if not listing:
+            return "", ""
+        names = [x.get("name", "") for x in json.loads(listing)
+                 if isinstance(x, dict) and "docker" in x.get("name", "").lower()]
+        for fn in sorted(names)[-3:][::-1]:          # newest few
+            raw = core.kudu_get(app, f"LogFiles/{fn}")
+            if not raw:
+                continue
+            for pat in _PORT_LOG_PATTERNS:
+                hits = pat.findall(raw)
+                if hits:
+                    return hits[-1], "container_log"   # most recent occurrence
+    except Exception:  # noqa: BLE001 — detection is best-effort, never fatal
+        pass
+    return "", ""
+
+
 def _conversion_risks(r, settings):
     """Preflight for the 6 application-level risks of a legacy DOCKER| -> sitecontainers
     conversion. Returns a list of (code, severity, message). severity:
@@ -260,12 +309,19 @@ def _conversion_risks(r, settings):
     legacy = r["container_mode"] == "legacy-single"
     if legacy:
         # R2 — port: sitecontainers needs an explicit targetPort. Legacy mode auto-detects
-        # the port; if WEBSITES_PORT isn't set we'd guess 80 and mis-route a non-80 app.
-        if not r.get("websites_port"):
+        # the port; guessing 80 would mis-route a non-80 app. We auto-detect from
+        # WEBSITES_PORT or the platform's own container-log detection; only block when
+        # neither yields a port.
+        if not r.get("target_port"):
             risks.append(("port", "block",
-                          "no WEBSITES_PORT — the container port can't be inferred; it would "
-                          "default to 80 and mis-route a non-80 app. Set WEBSITES_PORT or pass "
-                          "--target-port <n>."))
+                          "container port could not be detected (no WEBSITES_PORT and the "
+                          "container log is unreadable//silent) — it would default to 80 and "
+                          "mis-route a non-80 app. Pass --target-port <n> or "
+                          "--default-target-port <n> for the fleet."))
+        elif r.get("target_port_source") == "container_log":
+            risks.append(("port", "info",
+                          f"container port {r['target_port']} auto-detected from the platform's "
+                          f"own container log (no WEBSITES_PORT set)."))
         # R3 — private-registry pull credentials carried onto the main container
         if r.get("registry_private"):
             risks.append(("registry", "warn",
@@ -366,14 +422,16 @@ def render_sidecar_report(records, fmt="txt"):
         if buckets.get(b):
             lines.append(f"  {b:16} {len(buckets[b])}")
     lines.append("")
-    hdr = f"{'STATUS':17} {'MODE':13} {'TECH':8} {'SKU':10} {'APP'}"
+    hdr = f"{'STATUS':17} {'MODE':13} {'TECH':8} {'PORT':11} {'SKU':10} {'APP'}"
     lines.append(hdr)
     lines.append("-" * len(hdr))
     for r in sorted(containers, key=lambda x: (x["sidecar_status"], x["name"])):
         sc = r.get("sidecar", {})
+        _p = sc.get('target_port') or '?'
+        _ps = {'websites_port': 'cfg', 'container_log': 'log'}.get(sc.get('target_port_source'), '')
         lines.append(f"{r['sidecar_status']:17} {sc.get('container_mode',''):13} "
-                     f"{sc.get('technology_hint','') or '?':8} {sc.get('sku_tier','') or '?':10} "
-                     f"{r['subscription_name']}/{r['name']}")
+                     f"{sc.get('technology_hint','') or '?':8} {(_p + ('(' + _ps + ')' if _ps else '')):11} "
+                     f"{sc.get('sku_tier','') or '?':10} {r['subscription_name']}/{r['name']}")
         lines.append(f"{'':17} -> {r.get('sidecar_reason','')}")
         for code, sev, msg in sc.get("conversion_risks", []):
             mark = {"block": "✗ BLOCK", "warn": "! warn", "info": "· info"}.get(sev, sev)
@@ -546,14 +604,16 @@ def sidecar_deploy_one(app, creds, conn, args):
             and not args.what_if:
         # Conversion-risk preflight: hard-stop on any unresolved 'block' risk (e.g. unknown
         # port), log 'warn'/'info' so the operator sees them before the app is mutated.
+        _have_port = (getattr(args, "target_port", None)
+                      or getattr(args, "default_target_port", None))
         blocks = [m for code, sev, m in r.get("conversion_risks", [])
-                  if sev == "block" and not (code == "port" and getattr(args, "target_port", None))]
+                  if sev == "block" and not (code == "port" and _have_port)]
         if blocks:
             result["status"] = "needs-input"
             result["detail"] = "conversion blocked — " + "; ".join(blocks)
             return result
         for code, sev, m in r.get("conversion_risks", []):
-            if not (code == "port" and getattr(args, "target_port", None)):
+            if not (code == "port" and _have_port):
                 log(f"    [{name}] convert-risk [{sev}] {code}: {m}",
                     err=(sev in ("block", "warn")))
         try:
@@ -768,11 +828,16 @@ def convert_legacy_to_sitecontainers(app, args):
     image = linux_fx.split("|", 1)[1] if "|" in linux_fx else app.get("sidecar", {}).get("main_image", "")
     if not image:
         raise RuntimeError("could not determine the container image to convert")
-    # Port precedence: explicit --target-port > WEBSITES_PORT. The deploy preflight blocks
-    # conversion when neither is known, so we don't silently guess 80 and mis-route.
-    port = getattr(args, "target_port", None) or settings.get("WEBSITES_PORT")
+    # Port precedence: explicit --target-port > auto-detected (WEBSITES_PORT, else the
+    # platform's own container-log detection) > --default-target-port. The deploy preflight
+    # blocks when none of these yield a port, so we never silently guess 80 and mis-route.
+    port = (getattr(args, "target_port", None)
+            or app.get("sidecar", {}).get("target_port")
+            or settings.get("WEBSITES_PORT")
+            or getattr(args, "default_target_port", None))
     if not port:
-        raise RuntimeError("no container port (no --target-port, no WEBSITES_PORT)")
+        raise RuntimeError("no container port (none detected; pass --target-port or "
+                           "--default-target-port)")
 
     props = {"image": image, "isMain": True, "targetPort": str(port)}
     if startup:
@@ -968,7 +1033,8 @@ def build_parser():
     p.add_argument("--allow-alpine", action="store_true", help="proceed on Alpine/musl images (musl support unverified)")
     p.add_argument("--disable-app-insights", action="store_true", help="remove conflicting App Insights settings (stashed for uninstall)")
     p.add_argument("--allow-convert", action="store_true", help="permit converting legacy DOCKER| apps to sitecontainers (forces --parallel 1)")
-    p.add_argument("--target-port", help="container port for the converted main site-container (required when the legacy app has no WEBSITES_PORT)")
+    p.add_argument("--target-port", help="container port for the converted main site-container (overrides auto-detection)")
+    p.add_argument("--default-target-port", help="fleet fallback: port to use for apps where the container port cannot be auto-detected")
     p.add_argument("--revert-conversion", action="store_true", help="uninstall: also restore a converted app back to its original DOCKER| mode")
     p.add_argument("--include-slots", action="store_true", help="also apply to every deployment slot (default: production only)")
     p.add_argument("--keyvault-ref", metavar="VAULT", help="store DT_TENANTTOKEN as a Key Vault reference: creates/updates a secret in <VAULT> and writes @Microsoft.KeyVault(...). The app's managed identity must have secret get access.")
