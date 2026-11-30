@@ -676,7 +676,17 @@ def graph_inventory(subscription_ids, subscription=None):
         args = ["graph", "query", "-q", kql, "--first", "1000", "--skip", str(skip), "-o", "json"]
         for sid in subscription_ids:
             args += ["--subscriptions", sid]
-        data = run_az(args)
+        try:
+            data = run_az(args)
+        except RuntimeError as e:
+            # `az graph query` can be pathologically slow (or the extension missing) on a
+            # starved host. Don't crash the run: fall back to the ARM REST Graph call with
+            # a bearer token, which is the same query ~30x faster.
+            log(f"[inventory] az Resource Graph failed ({redact(str(e))[:90]}); "
+                f"falling back to ARM REST (tip: pass --rest to use it directly)", err=True)
+            rows = arm_graph(kql, subscription_ids, subscription=subscription)
+            log(f"[inventory] Resource Graph returned {len(rows)} site(s) (via REST fallback)")
+            return rows
         batch = data.get("data", []) if isinstance(data, dict) else (data or [])
         rows.extend(batch)
         if len(batch) >= 1000:
