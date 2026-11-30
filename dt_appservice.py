@@ -235,6 +235,13 @@ def main():
     core.NO_TOKEN_CACHE = args.no_token_cache
     core.AUTH_PREF = args.auth
 
+    # --rollback-on-fail runs inside the verify phase; without --verify it is inert and the
+    # run never confirms the agent actually loaded (fail-open still reports "deployed").
+    if args.rollback_on_fail and not args.verify:
+        log("[warn] --rollback-on-fail has no effect without --verify (rollback runs in the "
+            "verify phase). Add --verify, or the run only confirms config was applied — not "
+            "that the OneAgent loaded.", err=True)
+
     subs = core.resolve_subscriptions(args)
     records = core.build_app_records(args, subs)
     code_apps, container_apps, skipped = [], [], []

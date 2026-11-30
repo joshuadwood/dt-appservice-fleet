@@ -1936,7 +1936,11 @@ def _verify_azure(app):
     if not t:
         return ("unreachable", "container log fetched empty", None)
 
-    fail_open = "[dt-fleet] warning: oneagent unavailable" in t
+    # Both wrappers signal fail-open, with different wording:
+    #   resilient:      "[dt-fleet] WARNING: OneAgent unavailable; starting WITHOUT ..."
+    #   preserve-oryx:  "[dt-fleet] OneAgent unavailable; fail-open"
+    # Match the common substring so neither case is missed.
+    fail_open = "oneagent unavailable" in t
     boot = ("[dt-fleet] oneagent:" in t) or ("liboneagentproc" in t) or ("unpacking to" in t)
     connected = ("/communication" in t and "dynatrace.com" in t) or "connected to https://" in t
     inactivated = ("agent inactivated" in t) or ("active state to off" in t)
@@ -2095,6 +2099,14 @@ def main():
     USE_REST = args.rest
     NO_TOKEN_CACHE = args.no_token_cache
     AUTH_PREF = args.auth
+
+    # --rollback-on-fail only runs inside the post-deploy verify phase; without --verify it
+    # is inert AND the run never confirms the agent actually loaded (a fail-open wrapper
+    # still reports "deployed"). Warn loudly rather than let it look like a safety net.
+    if getattr(args, "rollback_on_fail", False) and not args.verify:
+        log("[warn] --rollback-on-fail has no effect without --verify (rollback runs in the "
+            "verify phase). Add --verify, or the run only confirms config was applied — not "
+            "that the OneAgent loaded.", err=True)
 
     # format resolution
     fmt = args.format

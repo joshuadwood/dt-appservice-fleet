@@ -1006,6 +1006,13 @@ def main():
     core.NO_TOKEN_CACHE = args.no_token_cache
     core.AUTH_PREF = args.auth
 
+    # --rollback-on-fail runs inside the verify phase; without --verify it is inert and the
+    # run never confirms the agent actually loaded.
+    if args.rollback_on_fail and not args.verify:
+        log("[warn] --rollback-on-fail has no effect without --verify (rollback runs in the "
+            "verify phase). Add --verify, or the run only confirms config was applied — not "
+            "that the OneAgent loaded.", err=True)
+
     if args.technology and args.technology not in DT_TECHNOLOGIES:
         raise SystemExit(f"--technology must be one of: {', '.join(sorted(DT_TECHNOLOGIES))}")
     tech_map = _load_tech_map(args.technology_map)
