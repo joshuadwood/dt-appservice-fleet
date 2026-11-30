@@ -29,6 +29,7 @@ Credentials (`dtApiEnvUrl`, `dtPaasToken`) are read from `creds.json`.
 | `dt_appservice.py` | **Unified entry (recommended).** One `assess`/`deploy`/`verify`/`uninstall`/`update` that **auto-routes each app**: Publish: Code → code path, Publish: Container → sidecar path. See [Unified tool](#unified-tool-code--container). |
 | `dt_appservice_fleet.py` | Code path (built-in image) — used directly or via the unified tool. `assess`/`deploy`/`verify`/`uninstall`. |
 | `dt_appservice_sidecar.py` | Sidecar path (containers/BYOC) — used directly or via the unified tool. `assess`/`deploy`/`verify`/`uninstall`/`update`. See [Container apps (sidecar path)](#container-apps-sidecar-path). |
+| `docs/sidecar-validation-runbook.md` (+ `.pdf`) | **Customer-shareable runbook** — deploy + validate the container (sidecar) path, with the agent-log decision tree for "deployed but not showing in Dynatrace". |
 | `provision_demo_apps.sh` | Stand up 4 demo App Services (2 Python, 2 Node — distinct frameworks). |
 | `provision_demo_containers.sh` | Stand up demo **container** Web Apps (sitecontainers + legacy DOCKER\| modes) for the sidecar path. |
 | `generate_load.py` | Drive CRUD traffic against the apps so OneAgent has requests to trace. |
