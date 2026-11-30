@@ -147,7 +147,7 @@ python3 dt_appservice_fleet.py uninstall \
 | `--start-app-cmd "<cmd>"` | launch command for apps with **no** startup command (Oryx implicit default) |
 | `--discover-start-cmd` | auto-detect that launch command from the app's files (package.json / Python entrypoint) — review with `--what-if` |
 | `--preserve-oryx` | **Node/Python, no startup command, SCM locked down:** inject the agent, then let the platform's own Oryx auto-detect run the app at boot — **no command or SCM access needed.** Handles compressed Oryx builds. Pair with `--rollback-on-fail`. |
-| `--leave-startup-command` | **Instrument without owning the Startup Command:** install the agent to `/home`, then restore the app's original command and inject via an `LD_PRELOAD` app setting. Steady state = your exact command, untouched. |
+| `--leave-startup-command` | **Instrument without owning the Startup Command:** install the agent to `/home`, then restore the app's original command and inject via an `LD_PRELOAD` app setting. Steady state = your exact command, untouched. **Use this for CI/CD-managed apps** — see [CI/CD durability](README.md#cicd-durability--will-my-next-deployment-remove-the-instrumentation). |
 | `--rollback-on-fail` | with `--verify`: if an app isn't serving HTTP after deploy (our change broke it), **auto-uninstall to restore it** — a deploy can never leave an app down. |
 | `--set-host-tag K=V` | extra Dynatrace `[Environment]K:V` tag (repeatable) |
 | `--detailed` | assess: fetch per-app startup cmd + DT state |
@@ -177,6 +177,24 @@ python3 dt_appservice_sidecar.py uninstall --subscription prod --rest --yes
 **Gotcha #1: tenant token ≠ PaaS token** (the tool derives it for you). Python containers
 are reported `unsupported-runtime` and skipped. Full detail + the two-paths comparison:
 [README → Container apps (sidecar path)](README.md#container-apps-sidecar-path).
+
+## Will my next CI/CD deployment wipe the instrumentation?
+
+A **normal code deploy** (zip deploy, Oryx build on push, run-from-package, FTP) does
+**not** touch the Startup Command, so instrumentation survives. But **IaC
+(ARM/Bicep/Terraform) that declares `appCommandLine`**, `az webapp config set
+--startup-file`, `az webapp up`, an Azure DevOps deploy task with a *Startup command*
+field, or Portal → Configuration → Save **will** overwrite it.
+
+For pipeline-managed apps, instrument so there's nothing custom to overwrite:
+
+```bash
+python3 dt_appservice.py deploy --subscription <sub> --app-service-name "<app>" \
+    --rest --yes --preserve-oryx --leave-startup-command --verify --rollback-on-fail
+```
+This leaves the Startup Command exactly as it was and injects via an `LD_PRELOAD` app
+setting. The tool is idempotent, so you can also run it as a **post-deploy pipeline step**.
+Full detail: [README → CI/CD durability](README.md#cicd-durability--will-my-next-deployment-remove-the-instrumentation).
 
 ## Naming / tagging in Dynatrace
 

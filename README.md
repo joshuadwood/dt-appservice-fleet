@@ -263,6 +263,63 @@ removes the `DT_*` / `START_APP_CMD` settings.
 
 ---
 
+## CI/CD durability — will my next deployment remove the instrumentation?
+
+**Short answer: a normal code deployment will not. Declarative IaC or a pipeline that
+manages the Startup Command will.**
+
+Everything this toolkit changes is **configuration**, not code:
+
+| What the tool writes | Where it lives | Typical CI/CD exposure |
+|---|---|---|
+| Startup Command (the OneAgent wrapper) | `siteConfig.appCommandLine` | **Higher** — stack/IaC tooling routinely owns this field |
+| `linuxFxVersion = sitecontainers` (container conversion) | `siteConfig.linuxFxVersion` | **Higher** — same reason |
+| `DT_*`, `START_APP_CMD`, `LD_PRELOAD` | App settings | Lower — but a template that manages the *whole* app-settings set can still drop them |
+| OneAgent binaries | `/home/dynatrace` (persistent Azure Files) | Unaffected by code deploys |
+
+**Safe — these do NOT touch the Startup Command:** zip deploy / `az webapp deploy` /
+OneDeploy, Oryx build on git push, run-from-package, FTP, and most
+`azure/webapps-deploy` GitHub Actions usage.
+
+**These DO overwrite it:**
+
+- `az webapp config set --startup-file …` or `az webapp up`
+- **ARM / Bicep / Terraform that declares `appCommandLine`** (frequently as `""`)
+- **Azure DevOps "Azure App Service deploy"** when its *Startup command* field is set (or
+  deliberately blanked)
+- Portal → **Configuration → Save**
+
+### Choosing a durable mode for code apps
+
+| Mode | Startup Command after deploy | Survives a pipeline that resets `siteConfig`? | Self-heals if `/home/dynatrace` is lost |
+|---|---|---|---|
+| default wrapper / `--resilient` | replaced by the wrapper | ✗ (wrapper is wiped → instrumentation lost) | ✓ (re-downloads on next boot) |
+| `--preserve-oryx` | replaced by the Oryx-preserving wrapper | ✗ | ✓ |
+| **`--leave-startup-command`** | **restored to the app's original value (often empty)** | **✓ — nothing custom to overwrite** | ✗ (re-run the tool) |
+
+**Recommended for pipeline-managed apps**, especially ones that had *no* Startup Command:
+
+```bash
+python3 dt_appservice.py deploy --subscription <sub> --app-service-name "<app>" \
+    --rest --yes --preserve-oryx --leave-startup-command \
+    --verify --rollback-on-fail
+```
+
+This installs the agent to `/home`, then **puts the Startup Command back exactly as it
+was** and injects via an `LD_PRELOAD` app setting — so a redeploy that resets `siteConfig`
+cannot remove the instrumentation.
+
+### Belt-and-braces (any mode)
+
+- The tool is **idempotent** — run it as a **post-deploy step in the pipeline** (or on a
+  schedule) with `--verify`; it re-applies anything missing and is a no-op otherwise.
+- For **IaC-managed** fleets, put the settings (and, for containers, the sitecontainers
+  mode + sidecar) **in the template** — that is the only way to survive a template re-apply.
+- `--verify` is what tells you instrumentation is actually live after a release;
+  `--rollback-on-fail` (which requires `--verify`) guarantees a run can't leave an app down.
+
+---
+
 ## Least privilege & auth (no Service Principal, no admin account)
 
 The tool is designed to run as **you** — your own `az login` (delegated user) — with
