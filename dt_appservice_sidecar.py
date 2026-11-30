@@ -674,7 +674,11 @@ def sidecar_verify_one(app, creds, args):
     return res
 
 
-def sidecar_uninstall_one(app, args):
+def sidecar_uninstall_one(app, args, force_revert=False):
+    """Remove the Dynatrace sidecar + settings. `force_revert` additionally undoes a
+    legacy->sitecontainers conversion WE performed (stashed DT_FLEET_ORIG_LINUXFX) even
+    without --revert-conversion: used by auto-rollback, where leaving a broken app in
+    converted mode (e.g. a wrong targetPort) would defeat the purpose of rolling back."""
     name, rg = app["name"], app["resource_group"]
     result = {"name": name, "rg": rg, "status": "", "detail": ""}
     sidecar_readiness(app, args.sidecar_name)
@@ -707,7 +711,8 @@ def sidecar_uninstall_one(app, args):
             remove.append("DT_FLEET_ORIG_APPINSIGHTS")
         # optional: revert a sitecontainers conversion back to the original DOCKER| mode
         reverted = ""
-        if getattr(args, "revert_conversion", False) and settings.get("DT_FLEET_ORIG_LINUXFX"):
+        if (force_revert or getattr(args, "revert_conversion", False)) \
+                and settings.get("DT_FLEET_ORIG_LINUXFX"):
             orig_fx = settings["DT_FLEET_ORIG_LINUXFX"]
             log(f"    [{name}] reverting conversion -> linuxFxVersion='{orig_fx}'...")
             core.arm_resource("PATCH", app["id"], "/config/web",
@@ -1136,7 +1141,7 @@ def main():
                     if v["verdict"].startswith("CONFIRMED") or core.app_http_ok(a):
                         continue
                     log(f"    [{nm}] NOT serving HTTP (verdict '{v['verdict']}') — rolling back...", err=True)
-                    rb = sidecar_uninstall_one(a, args)
+                    rb = sidecar_uninstall_one(a, args, force_revert=True)
                     rolled += 1
                     log(f"    [{nm}] rollback -> {rb['status']}: {rb['detail']}", err=True)
                 log(f"[rollback] {rolled}/{len(verdicts)} restored (were not serving HTTP); rest healthy.")

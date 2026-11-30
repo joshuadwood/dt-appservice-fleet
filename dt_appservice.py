@@ -163,7 +163,9 @@ def _verify_all(deployed_code, deployed_ctr, creds, args):
             if v["verdict"].startswith("CONFIRMED") or core.app_http_ok(a):
                 continue
             log(f"    [{nm}] NOT serving HTTP (verdict '{v['verdict']}') — rolling back...", err=True)
-            rb = (side.sidecar_uninstall_one(a, args) if a.get("sidecar")
+            # force_revert: also undo a legacy->sitecontainers conversion we performed, so
+            # a rolled-back app isn't left converted (e.g. with a wrong targetPort).
+            rb = (side.sidecar_uninstall_one(a, args, force_revert=True) if a.get("sidecar")
                   else core.uninstall_one(a, args))
             rolled += 1
             log(f"    [{nm}] rollback -> {rb['status']}: {rb['detail']}", err=True)
