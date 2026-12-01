@@ -1,5 +1,9 @@
 # Secrets — NEVER commit
 creds.json
+registry-creds.json
+*registry-creds*.json
+*.creds.json
+!registry-creds.example.json
 *.pem
 *.key
 .env

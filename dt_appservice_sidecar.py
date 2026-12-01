@@ -668,6 +668,49 @@ def _effective_tech(app, args, warn=False):
     return "all"
 
 
+_REG_CREDS_CACHE = {}
+
+
+def load_registry_creds(args):
+    """Registry pull credentials for a converted MAIN container, in priority order:
+      1. --registry-user / --registry-password (explicit, e.g. materialized inline)
+      2. --registry-creds-file  (JSON: {"registryUser": "...", "registryPassword": "..."})
+      3. creds.json keys registryUser / registryPassword
+    Returns (user, password) or ("", ""). The file is intended to be populated from Key
+    Vault at deploy time and kept OUT of git (see .gitignore); the value is never logged.
+    Typical fleet use: one shared JFrog user/password covers every app."""
+    u = getattr(args, "registry_user", None)
+    p = getattr(args, "registry_password", None)
+    if u and p:
+        return u, p
+    path = getattr(args, "registry_creds_file", None)
+    if not path:
+        cj = getattr(args, "creds", None)
+        if cj and os.path.exists(cj):
+            path = cj
+    if not path:
+        return "", ""
+    if path in _REG_CREDS_CACHE:
+        return _REG_CREDS_CACHE[path]
+    try:
+        with open(path) as fh:
+            d = json.load(fh)
+        c = d.get("credentials", d)
+        u = c.get("registryUser") or c.get("registry_user") or ""
+        p = c.get("registryPassword") or c.get("registry_password") or ""
+        if u and p:
+            mode = os.stat(path).st_mode & 0o077
+            if mode:
+                log(f"[warn] {path} is group/other-readable — it holds a registry password; "
+                    f"chmod 600 it.", err=True)
+            vlog(f"[registry] credentials loaded from {path} (user={u}, password=<redacted>)")
+    except Exception as e:  # noqa: BLE001
+        log(f"[warn] could not read registry creds from {path}: {redact(str(e))[:100]}", err=True)
+        u = p = ""
+    _REG_CREDS_CACHE[path] = (u, p)
+    return u, p
+
+
 def _registry_auth_props(args):
     """Map --registry-auth to sitecontainer authType + identity fields."""
     ra = (args.registry_auth or "anonymous")
@@ -784,8 +827,7 @@ def sidecar_deploy_one(app, creds, conn, args):
         # port), log 'warn'/'info' so the operator sees them before the app is mutated.
         _have_port = (getattr(args, "target_port", None)
                       or getattr(args, "default_target_port", None))
-        _have_creds = bool(getattr(args, "registry_user", None)
-                           and getattr(args, "registry_password", None))
+        _have_creds = all(load_registry_creds(args))
         blocks = [m for code, sev, m in r.get("conversion_risks", [])
                   if sev == "block"
                   and not (code == "port" and _have_port)
@@ -1035,8 +1077,7 @@ def convert_legacy_to_sitecontainers(app, args):
     pwd = settings.get("DOCKER_REGISTRY_SERVER_PASSWORD")
     acr_mi = str(cp.get("acrUseManagedIdentityCreds", "")).lower() == "true"
     acr_id = cp.get("acrUserManagedIdentityId") or ""
-    ov_u = getattr(args, "registry_user", None)
-    ov_p = getattr(args, "registry_password", None)
+    ov_u, ov_p = load_registry_creds(args)
     if ov_u and ov_p:                       # explicit override wins
         props.update(authType="UserCredentials", userName=ov_u, passwordSecret=ov_p)
     elif user and pwd and not str(pwd).strip().lower().startswith("@microsoft.keyvault"):
@@ -1229,6 +1270,7 @@ def build_parser():
     p.add_argument("--target-port", help="container port for the converted main site-container (overrides auto-detection)")
     p.add_argument("--registry-user", help="registry username for the converted MAIN container (when the app's DOCKER_REGISTRY_SERVER_* creds can't be carried, e.g. a Key Vault reference)")
     p.add_argument("--registry-password", help="registry password for the converted MAIN container (pairs with --registry-user)")
+    p.add_argument("--registry-creds-file", metavar="FILE", help='JSON file with {"registryUser": "...", "registryPassword": "..."} — populate it from Key Vault at deploy time; keep it out of git (gitignored). One shared credential can cover the whole fleet.')
     p.add_argument("--default-target-port", help="fleet fallback: port to use for apps where the container port cannot be auto-detected")
     p.add_argument("--revert-conversion", action="store_true", help="uninstall: also restore a converted app back to its original DOCKER| mode")
     p.add_argument("--include-slots", action="store_true", help="also apply to every deployment slot (default: production only)")

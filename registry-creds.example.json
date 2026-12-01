@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy to registry-creds.json (gitignored) and populate from Key Vault at deploy time. Used as the MAIN container's pull credentials when converting a legacy DOCKER| app to sitecontainers, because a sitecontainer cannot resolve an @Microsoft.KeyVault(...) reference. One shared registry user/password typically covers the whole fleet.",
+  "_populate": "registry-creds.json <<EOF  {\"registryUser\": \"$(az keyvault secret show --vault-name <vault> --name <user-secret> --query value -o tsv)\", \"registryPassword\": \"$(az keyvault secret show --vault-name <vault> --name <pw-secret> --query value -o tsv)\"}  EOF ; chmod 600 registry-creds.json",
+  "registryUser": "<jfrog-service-account>",
+  "registryPassword": "<token-or-password>"
+}

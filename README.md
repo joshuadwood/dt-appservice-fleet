@@ -511,6 +511,37 @@ Readiness statuses: **sidecar-ready** · **needs-conversion** (legacy `DOCKER|` 
 | `--sidecar-wait <s>` | max wait for the agent to land on `/home` (the tool **polls** and proceeds as soon as it appears) |
 | `--include-slots` · `--keyvault-ref <vault>` · `--prune-old-versions` | apply to slots · store the tenant token as a Key Vault reference · delete stale agent versions |
 
+### Private registries: pull credentials when converting
+
+Converting a legacy `DOCKER|` app moves the image pull onto the main **sitecontainer**,
+which needs a **literal** username/password. An `@Microsoft.KeyVault(...)` reference in
+`DOCKER_REGISTRY_SERVER_PASSWORD` works in legacy mode (App Service resolves KV references
+for *app settings*) but **cannot be resolved by a sitecontainer** — passing it through
+yields `Image pull failed with forbidden or unauthorized` and takes the app down. The tool
+therefore **blocks** that conversion rather than breaking the app.
+
+Supply the credential at deploy time instead (one shared registry account usually covers
+the whole fleet):
+
+```bash
+cp registry-creds.example.json registry-creds.json && chmod 600 registry-creds.json
+# populate from Key Vault — the file is gitignored
+cat > registry-creds.json <<EOF
+{"registryUser":"$(az keyvault secret show --vault-name <vault> --name <user-secret> --query value -o tsv)",
+ "registryPassword":"$(az keyvault secret show --vault-name <vault> --name <pw-secret> --query value -o tsv)"}
+EOF
+
+python3 dt_appservice.py deploy --subscription <sub> --rest --yes \
+    --allow-convert --enable-storage --registry-creds-file registry-creds.json \
+    --verify --rollback-on-fail
+```
+
+Resolution order: `--registry-user`/`--registry-password` > `--registry-creds-file` >
+`registryUser`/`registryPassword` in `creds.json`. The password is never logged, and the
+tool warns if the file is group/other-readable. Key Vault stays the source of truth — a
+rotation just means re-running the tool. ACR **managed-identity** pull needs none of this
+and is preferred where available.
+
 ### Hard edges (customer-facing)
 
 - **Tenant token ≠ PaaS token** — the #1 silent failure. The tool derives the tenant
