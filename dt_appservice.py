@@ -67,11 +67,21 @@ def _assess(code_apps, container_apps, args):
         lines.append("")
         lines.append("CONTAINER (sidecar path)")
         lines.append("-" * 50)
+        # Same columns as `dt_appservice_sidecar.py assess` — PORT (+ where it came from)
+        # and TECH are what decide whether --target-port / --technology are needed.
+        lines.append(f"  {'STATUS':17} {'MODE':13} {'TECH':8} {'PORT':11} {'SKU':10} APP")
         for a in sorted(container_apps, key=lambda x: x["name"]):
             sc = a.get("sidecar", {})
+            port = sc.get("target_port") or "?"
+            src = {"websites_port": "cfg", "container_log": "log"}.get(sc.get("target_port_source"), "")
             lines.append(f"  {a.get('sidecar_status',''):17} {sc.get('container_mode',''):13} "
-                         f"{a['subscription_name']}/{a['name']}")
-            lines.append(f"  {'':17} {a.get('sidecar_reason','')}")
+                         f"{sc.get('technology_hint','') or '?':8} "
+                         f"{(port + ('(' + src + ')' if src else '')):11} "
+                         f"{sc.get('sku_tier','') or '?':10} {a['subscription_name']}/{a['name']}")
+            lines.append(f"  {'':17} -> {a.get('sidecar_reason','')}")
+            for code, sev, msg in sc.get("conversion_risks", []):
+                mark = {"block": "✗ BLOCK", "warn": "! warn", "info": "· info"}.get(sev, sev)
+                lines.append(f"  {'':17}    {mark} [{code}] {msg}")
     print("\n" + "\n".join(lines))
 
 
