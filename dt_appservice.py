@@ -236,6 +236,8 @@ def build_parser():
     p.add_argument("--allow-convert", action="store_true"); p.add_argument("--revert-conversion", action="store_true")
     p.add_argument("--target-port", help="container port for a converted main site-container (overrides auto-detection)")
     p.add_argument("--default-target-port", help="fleet fallback port when the container port cannot be auto-detected")
+    p.add_argument("--registry-user", help="registry username for a converted MAIN container (when the app's creds can't be carried)")
+    p.add_argument("--registry-password", help="registry password for a converted MAIN container")
     p.add_argument("--include-slots", action="store_true"); p.add_argument("--prune-old-versions", action="store_true")
     p.add_argument("--keyvault-ref", metavar="VAULT")
     return p

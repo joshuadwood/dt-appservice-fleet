@@ -241,8 +241,17 @@ def sidecar_readiness(app, sidecar_name=DEFAULT_SIDECAR_NAME, tech_map=None):
     r["websites_port"] = settings.get("WEBSITES_PORT") or ""
     # Auto-detect the container port so a fleet doesn't need per-app log archaeology.
     r["target_port"], r["target_port_source"] = detect_target_port(app, settings)
-    r["registry_private"] = bool(settings.get("DOCKER_REGISTRY_SERVER_USERNAME")
-                                 or str(cfg.get("acrUseManagedIdentityCreds", "")).lower() == "true")
+    _ru = settings.get("DOCKER_REGISTRY_SERVER_URL") or ""
+    _un = settings.get("DOCKER_REGISTRY_SERVER_USERNAME") or ""
+    _pw = settings.get("DOCKER_REGISTRY_SERVER_PASSWORD") or ""
+    _mi = str(cfg.get("acrUseManagedIdentityCreds", "")).lower() == "true"
+    r["registry_private"] = bool(_ru or _un or _mi)
+    r["registry_mi"] = _mi
+    # Credentials we can actually carry onto the main sitecontainer. A Key Vault reference
+    # is NOT usable here: the sitecontainer takes a literal secret, so passing the
+    # "@Microsoft.KeyVault(...)" string through yields an unauthorized image pull.
+    r["registry_cred_kv_ref"] = _pw.strip().lower().startswith("@microsoft.keyvault")
+    r["registry_creds_usable"] = bool(_un and _pw and not r["registry_cred_kv_ref"]) or _mi
     r["sku_small"] = r["sku_tier"].lower() in ("basic",)
     r["conversion_risks"] = _conversion_risks(r, settings)
 
@@ -448,8 +457,20 @@ def _conversion_risks(r, settings):
             risks.append(("port", "info",
                           f"container port {r['target_port']} auto-detected from the platform's "
                           f"own container log (no WEBSITES_PORT set)."))
-        # R3 — private-registry pull credentials carried onto the main container
-        if r.get("registry_private"):
+        # R3 — private-registry pull credentials carried onto the main container. If we
+        # cannot carry usable credentials the converted app CANNOT PULL ITS IMAGE and goes
+        # down, so this blocks rather than warns.
+        if r.get("registry_private") and not r.get("registry_creds_usable"):
+            why = ("the password app setting is a Key Vault reference, which a sitecontainer "
+                   "cannot resolve" if r.get("registry_cred_kv_ref")
+                   else "DOCKER_REGISTRY_SERVER_USERNAME/PASSWORD are not both readable")
+            risks.append(("registry", "block",
+                          f"private registry but pull credentials cannot be carried: {why}. "
+                          f"Converting would make the main container fail to pull "
+                          f"(forbidden/unauthorized) and take the app down. Use "
+                          f"--registry-user/--registry-password, or switch the app to "
+                          f"managed-identity pull, before converting."))
+        elif r.get("registry_private"):
             risks.append(("registry", "warn",
                           "private registry — pull credentials are carried to the main "
                           "container; verify they still resolve after conversion."))
@@ -763,14 +784,18 @@ def sidecar_deploy_one(app, creds, conn, args):
         # port), log 'warn'/'info' so the operator sees them before the app is mutated.
         _have_port = (getattr(args, "target_port", None)
                       or getattr(args, "default_target_port", None))
+        _have_creds = bool(getattr(args, "registry_user", None)
+                           and getattr(args, "registry_password", None))
         blocks = [m for code, sev, m in r.get("conversion_risks", [])
-                  if sev == "block" and not (code == "port" and _have_port)]
+                  if sev == "block"
+                  and not (code == "port" and _have_port)
+                  and not (code == "registry" and _have_creds)]
         if blocks:
             result["status"] = "needs-input"
             result["detail"] = "conversion blocked — " + "; ".join(blocks)
             return result
         for code, sev, m in r.get("conversion_risks", []):
-            if not (code == "port" and _have_port):
+            if not (code == "port" and _have_port) and not (code == "registry" and _have_creds):
                 log(f"    [{name}] convert-risk [{sev}] {code}: {m}",
                     err=(sev in ("block", "warn")))
         try:
@@ -1010,7 +1035,11 @@ def convert_legacy_to_sitecontainers(app, args):
     pwd = settings.get("DOCKER_REGISTRY_SERVER_PASSWORD")
     acr_mi = str(cp.get("acrUseManagedIdentityCreds", "")).lower() == "true"
     acr_id = cp.get("acrUserManagedIdentityId") or ""
-    if user and pwd:
+    ov_u = getattr(args, "registry_user", None)
+    ov_p = getattr(args, "registry_password", None)
+    if ov_u and ov_p:                       # explicit override wins
+        props.update(authType="UserCredentials", userName=ov_u, passwordSecret=ov_p)
+    elif user and pwd and not str(pwd).strip().lower().startswith("@microsoft.keyvault"):
         props.update(authType="UserCredentials", userName=user, passwordSecret=pwd)
     elif acr_mi and acr_id:
         props.update(authType="UserAssigned", userManagedIdentityClientId=acr_id)
@@ -1198,6 +1227,8 @@ def build_parser():
     p.add_argument("--disable-app-insights", action="store_true", help="remove conflicting App Insights settings (stashed for uninstall)")
     p.add_argument("--allow-convert", action="store_true", help="permit converting legacy DOCKER| apps to sitecontainers (forces --parallel 1)")
     p.add_argument("--target-port", help="container port for the converted main site-container (overrides auto-detection)")
+    p.add_argument("--registry-user", help="registry username for the converted MAIN container (when the app's DOCKER_REGISTRY_SERVER_* creds can't be carried, e.g. a Key Vault reference)")
+    p.add_argument("--registry-password", help="registry password for the converted MAIN container (pairs with --registry-user)")
     p.add_argument("--default-target-port", help="fleet fallback: port to use for apps where the container port cannot be auto-detected")
     p.add_argument("--revert-conversion", action="store_true", help="uninstall: also restore a converted app back to its original DOCKER| mode")
     p.add_argument("--include-slots", action="store_true", help="also apply to every deployment slot (default: production only)")
