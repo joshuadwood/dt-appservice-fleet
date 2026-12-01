@@ -551,12 +551,14 @@ def _dt_settings(app, conn, args, version, tenant_token=None):
     }
     if conn.get("network_zone"):
         s["DT_NETWORK_ZONE"] = conn["network_zone"]
-    # Naming / enrichment — parity with the code path. Only written when explicitly asked:
-    # defaulting OTEL_SERVICE_NAME would RENAME already-reporting container services (new
-    # entity, lost history), so it stays opt-in via --service-name.
+    # Naming / enrichment — parity with the code path: the Dynatrace SERVICE entity is
+    # named after the App Service site by default (override with --service-name), so code
+    # and container apps are named consistently. NOTE: applying this to an already-reporting
+    # container app renames its service entity (new entity, history starts fresh) — deploy
+    # warns per app when that will happen.
     fmt = dict(name=name, rg=app["resource_group"], sub=app["subscription_id"])
-    if getattr(args, "service_name", None):
-        s["OTEL_SERVICE_NAME"] = args.service_name.format(**fmt)
+    s["OTEL_SERVICE_NAME"] = (args.service_name.format(**fmt)
+                              if getattr(args, "service_name", None) else name)
     if getattr(args, "otel_resource_attributes", None):
         s["OTEL_RESOURCE_ATTRIBUTES"] = args.otel_resource_attributes
     if getattr(args, "host_name", None):
@@ -693,6 +695,13 @@ def sidecar_deploy_one(app, creds, conn, args):
                 log(f"    [{name}] removing {len(stash)} App Insights setting(s)...")
                 core.arm_delete_appsettings(app, list(stash.keys()))
 
+        # Renaming guard: an already-instrumented app that has no OTEL_SERVICE_NAME yet is
+        # currently reporting under Dynatrace's derived name; writing one renames it.
+        if r.get("dt_instrumented") and not (app.get("app_settings") or {}).get("OTEL_SERVICE_NAME"):
+            _svc = (args.service_name.format(name=name, rg=rg, sub=app["subscription_id"])
+                    if getattr(args, "service_name", None) else name)
+            log(f"    [{name}] NOTE: setting OTEL_SERVICE_NAME='{_svc}' renames this app's "
+                f"Dynatrace service entity (history starts fresh on the new entity).", err=True)
         token = None
         if args.keyvault_ref:
             log(f"    [{name}] storing tenant token in Key Vault '{args.keyvault_ref}'...")
