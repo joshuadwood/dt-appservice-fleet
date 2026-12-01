@@ -339,6 +339,12 @@ def _conversion_risks(r, settings):
         risks.append(("iac", "info",
                       "if ARM/Bicep/Terraform manages this app, re-applying its template "
                       "reverts it to DOCKER| mode."))
+    # Technology fallback: an opaque image name means no runtime hint, so the bootstrapper
+    # pulls ALL code modules — slower and more restart-race-prone.
+    if not r.get("technology_hint"):
+        risks.append(("tech", "warn",
+                      "no runtime inferred from the image name — bootstrapper would download "
+                      "ALL code modules (slow); pass --technology or --technology-map"))
     # R5 — SKU headroom: conversion adds a sidecar alongside the main on the same plan
     if r.get("sku_small"):
         risks.append(("sku", "warn",
@@ -455,7 +461,8 @@ AI_KEYS = ["APPLICATIONINSIGHTS_CONNECTION_STRING", "APPINSIGHTS_INSTRUMENTATION
 # settings this path writes; removed on uninstall
 DT_SETTING_KEYS = ["DT_CONNECTION_POINT", "DT_TENANT", "DT_TENANTTOKEN", "DT_NETWORK_ZONE",
                    "DT_TAGS", "DT_LOGSTREAM", "DT_LOGLEVELCON", "DT_FLEET_SIDECAR_VERSION",
-                   "DT_FLEET_PATH"]
+                   "DT_FLEET_PATH", "OTEL_SERVICE_NAME", "OTEL_RESOURCE_ATTRIBUTES",
+                   "DT_LOCALTOVIRTUALHOSTNAME"]
 
 
 def resolve_oneagent_version(explicit=None):
@@ -495,11 +502,23 @@ def _sidecar_startup(tech):
     return cmd
 
 
-def _effective_tech(app, args):
+def _effective_tech(app, args, warn=False):
+    """Dynatrace --technology for the bootstrapper: explicit flag > image-name hint > 'all'.
+    'all' works but downloads EVERY code module, which is markedly slower onto the SMB
+    /home mount — slow enough that a restart can race it and leave the app uninstrumented.
+    Warn when we land on it so the operator can pin the runtime."""
     if args.technology:
         return args.technology
     hint = app.get("sidecar", {}).get("technology_hint")
-    return hint if hint and hint != "python" else "all"
+    if hint and hint != "python":
+        return hint
+    if warn:
+        img = app.get("sidecar", {}).get("main_image", "") or "(unknown image)"
+        log(f"    [{app['name']}] no runtime inferred from image '{img}' -> using "
+            f"--technology=all (downloads ALL code modules; slower bootstrap, and a restart "
+            f"can race it). Pass --technology <java|nodejs|dotnet|php|go> or --technology-map.",
+            err=True)
+    return "all"
 
 
 def _registry_auth_props(args):
@@ -532,6 +551,16 @@ def _dt_settings(app, conn, args, version, tenant_token=None):
     }
     if conn.get("network_zone"):
         s["DT_NETWORK_ZONE"] = conn["network_zone"]
+    # Naming / enrichment — parity with the code path. Only written when explicitly asked:
+    # defaulting OTEL_SERVICE_NAME would RENAME already-reporting container services (new
+    # entity, lost history), so it stays opt-in via --service-name.
+    fmt = dict(name=name, rg=app["resource_group"], sub=app["subscription_id"])
+    if getattr(args, "service_name", None):
+        s["OTEL_SERVICE_NAME"] = args.service_name.format(**fmt)
+    if getattr(args, "otel_resource_attributes", None):
+        s["OTEL_RESOURCE_ATTRIBUTES"] = args.otel_resource_attributes
+    if getattr(args, "host_name", None):
+        s["DT_LOCALTOVIRTUALHOSTNAME"] = args.host_name.format(**fmt)
     return s
 
 
@@ -631,7 +660,7 @@ def sidecar_deploy_one(app, creds, conn, args):
         return result
 
     version = args._resolved_version
-    tech = _effective_tech(app, args)
+    tech = _effective_tech(app, args, warn=True)
     image = _sidecar_image(version, args.image_registry)
     startup = _sidecar_startup(tech)
     status = app.get("sidecar_status")
@@ -1047,6 +1076,9 @@ def build_parser():
     p.add_argument("--no-dt-check", action="store_true", help="verify: skip the Dynatrace-side entity check")
     p.add_argument("--no-traffic", action="store_true", help="verify: do not generate traffic while polling")
     p.add_argument("--env-tag", default="demo", help="value for DT_TAGS env=")
+    p.add_argument("--service-name", help="OTEL_SERVICE_NAME for the Dynatrace service entity; supports {name}/{rg}/{sub} placeholders. NOTE: setting this on an already-reporting app renames its service entity.")
+    p.add_argument("--otel-resource-attributes", help="OTEL_RESOURCE_ATTRIBUTES, e.g. 'service.namespace=retail,deployment.environment=prod'")
+    p.add_argument("--host-name", help="DT_LOCALTOVIRTUALHOSTNAME for the host entity; supports {name}/{rg}/{sub} placeholders")
     p.add_argument("--set-host-tag", action="append", metavar="KEY=VALUE", help="extra DT_TAGS entry (repeatable)")
     p.add_argument("--state-file", help="JSONL checkpoint for resumable rollouts")
     p.add_argument("--ntfy-topic", help="ntfy.sh topic for progress notifications")
