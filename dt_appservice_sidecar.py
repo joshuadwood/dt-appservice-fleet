@@ -250,7 +250,8 @@ def sidecar_readiness(app, sidecar_name=DEFAULT_SIDECAR_NAME, tech_map=None):
     # Credentials we can actually carry onto the main sitecontainer. A Key Vault reference
     # is NOT usable here: the sitecontainer takes a literal secret, so passing the
     # "@Microsoft.KeyVault(...)" string through yields an unauthorized image pull.
-    r["registry_cred_kv_ref"] = _pw.strip().lower().startswith("@microsoft.keyvault")
+    r["registry_cred_kv_ref"] = bool(_KV_REF.search(_pw))
+    r["registry_cred_kv_vault"], r["registry_cred_kv_secret"] = parse_kv_ref(_pw)
     r["registry_creds_usable"] = bool(_un and _pw and not r["registry_cred_kv_ref"]) or _mi
     r["sku_small"] = r["sku_tier"].lower() in ("basic",)
     r["conversion_risks"] = _conversion_risks(r, settings)
@@ -289,6 +290,27 @@ def arm_container_logs(app, timeout=90):
     except Exception as e:  # noqa: BLE001 — best effort
         vlog(f"[{app.get('name')}] ARM containerlogs unavailable: {type(e).__name__}")
         return ""
+
+
+_KV_REF = re.compile(r"@Microsoft\.KeyVault\((.*?)\)", re.IGNORECASE)
+
+
+def parse_kv_ref(value):
+    """('vault', 'secret') from either Key Vault reference syntax, else ('', '').
+      @Microsoft.KeyVault(SecretUri=https://<vault>.vault.azure.net/secrets/<secret>/<ver>)
+      @Microsoft.KeyVault(VaultName=<vault>;SecretName=<secret>;SecretVersion=<ver>)
+    Used to tell the operator exactly which secret to materialize."""
+    m = _KV_REF.search(value or "")
+    if not m:
+        return "", ""
+    inner = m.group(1)
+    u = re.search(r"SecretUri\s*=\s*https://([^.]+)\.vault\.azure\.net/secrets/([^/\s;)]+)",
+                  inner, re.IGNORECASE)
+    if u:
+        return u.group(1), u.group(2)
+    v = re.search(r"VaultName\s*=\s*([^;\s)]+)", inner, re.IGNORECASE)
+    n = re.search(r"SecretName\s*=\s*([^;\s)]+)", inner, re.IGNORECASE)
+    return (v.group(1) if v else ""), (n.group(1) if n else "")
 
 
 _SCM_SECTION = re.compile(r"(?im)^[^\n]*_scm_docker\.log\s*:")
@@ -461,9 +483,15 @@ def _conversion_risks(r, settings):
         # cannot carry usable credentials the converted app CANNOT PULL ITS IMAGE and goes
         # down, so this blocks rather than warns.
         if r.get("registry_private") and not r.get("registry_creds_usable"):
-            why = ("the password app setting is a Key Vault reference, which a sitecontainer "
-                   "cannot resolve" if r.get("registry_cred_kv_ref")
-                   else "DOCKER_REGISTRY_SERVER_USERNAME/PASSWORD are not both readable")
+            if r.get("registry_cred_kv_ref"):
+                _v, _n = r.get("registry_cred_kv_vault", ""), r.get("registry_cred_kv_secret", "")
+                _where = (f" (vault '{_v}', secret '{_n}' — materialize with: az keyvault "
+                          f"secret show --vault-name {_v} --name {_n} --query value -o tsv)"
+                          if _v and _n else "")
+                why = ("the password app setting is a Key Vault reference, which a "
+                       f"sitecontainer cannot resolve{_where}")
+            else:
+                why = "DOCKER_REGISTRY_SERVER_USERNAME/PASSWORD are not both readable"
             risks.append(("registry", "block",
                           f"private registry but pull credentials cannot be carried: {why}. "
                           f"Converting would make the main container fail to pull "
