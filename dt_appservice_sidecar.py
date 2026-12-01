@@ -266,21 +266,71 @@ _PORT_LOG_PATTERNS = [
 ]
 
 
+def arm_container_logs(app, timeout=90):
+    """Fetch the app's container log over the ARM control plane
+    (POST .../sites/{name}/containerlogs). Unlike Kudu/SCM this is served by
+    management.azure.com, so it still works when the SCM site is IP-restricted — which is
+    exactly when file-based diagnosis is impossible. Returns text, or "" on failure."""
+    url = f"{core.ARM}{app['id']}/containerlogs?api-version={SITECONTAINER_API}"
+    req = urllib.request.Request(url, data=b"", method="POST", headers={
+        "Authorization": f"Bearer {core.arm_token(app.get('subscription_id'))}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode(errors="replace")
+    except Exception as e:  # noqa: BLE001 — best effort
+        vlog(f"[{app.get('name')}] ARM containerlogs unavailable: {type(e).__name__}")
+        return ""
+
+
+_SCM_SECTION = re.compile(r"(?im)^[^\n]*_scm_docker\.log\s*:")
+_ANY_SECTION = re.compile(r"(?im)^[^\n]*_docker\.log\s*:")
+
+
+def _app_log_sections(text):
+    """Keep only the APP container's log sections from a concatenated container-log dump.
+    The ARM containerlogs response joins several files (`..._default_docker.log`,
+    `..._default_scm_docker.log`, ...). The SCM/Kudu container runs its own web server on
+    its own port, so including it would yield a wrong targetPort."""
+    if not text:
+        return ""
+    marks = [(m.start(), m.group(0)) for m in _ANY_SECTION.finditer(text)]
+    if not marks:
+        return text                      # single/unlabelled dump — use as-is
+    out, bounds = [], marks + [(len(text), "")]
+    for i, (pos, header) in enumerate(marks):
+        if _SCM_SECTION.match(header):   # skip the SCM container's log
+            continue
+        out.append(text[pos:bounds[i + 1][0]])
+    return "\n".join(out)
+
+
 def detect_target_port(app, settings):
     """Determine the container's listening port without asking the operator.
     Returns (port_str, source) — source in {websites_port, container_log, ""}.
 
     Order:
       1. WEBSITES_PORT app setting (authoritative when the owner set it)
-      2. Parse the platform's own detection out of the container docker log (the
-         `docker run -p <host>:<container>` line) — this is what App Service itself
-         resolved for the legacy DOCKER| app, so it's the ground truth.
-    Returns ("", "") when neither is available (the caller then blocks or uses a default).
+      2. The platform's own detection parsed out of the container log — the
+         `docker run -p <host>:<container>` line is what App Service itself resolved for
+         the legacy DOCKER| app, so it is ground truth. Read over ARM first (works when
+         SCM/Kudu is IP-restricted), then via Kudu.
+    Returns ("", "") when none are available (the caller then blocks or uses a default).
     """
     wp = (settings or {}).get("WEBSITES_PORT")
     if wp and str(wp).strip().isdigit():
         return str(wp).strip(), "websites_port"
-    # container log via Kudu (best-effort: unavailable when SCM is IP-restricted)
+    # ARM-plane container logs: goes through management.azure.com, NOT the SCM site, so it
+    # still works when Kudu/SCM is IP-restricted (the common enterprise case).
+    # IMPORTANT: the response concatenates several log files, including the SCM/Kudu
+    # container's own log, whose ports are NOT the app's. Strip those sections first — a
+    # wrong port silently mis-routes the app, which is worse than reporting "unknown".
+    txt = _app_log_sections(arm_container_logs(app))
+    if txt:
+        for pat in _PORT_LOG_PATTERNS:
+            hits = pat.findall(txt)
+            if hits:
+                return hits[-1], "arm_log"
+    # container log via Kudu (fallback; unavailable when SCM is IP-restricted)
     try:
         listing = core.kudu_get(app, "LogFiles/")
         if not listing:
@@ -315,10 +365,10 @@ def _conversion_risks(r, settings):
         if not r.get("target_port"):
             risks.append(("port", "block",
                           "container port could not be detected (no WEBSITES_PORT and the "
-                          "container log is unreadable//silent) — it would default to 80 and "
+                          "container log has no port line) — it would default to 80 and "
                           "mis-route a non-80 app. Pass --target-port <n> or "
                           "--default-target-port <n> for the fleet."))
-        elif r.get("target_port_source") == "container_log":
+        elif r.get("target_port_source") in ("arm_log", "container_log"):
             risks.append(("port", "info",
                           f"container port {r['target_port']} auto-detected from the platform's "
                           f"own container log (no WEBSITES_PORT set)."))
@@ -434,7 +484,7 @@ def render_sidecar_report(records, fmt="txt"):
     for r in sorted(containers, key=lambda x: (x["sidecar_status"], x["name"])):
         sc = r.get("sidecar", {})
         _p = sc.get('target_port') or '?'
-        _ps = {'websites_port': 'cfg', 'container_log': 'log'}.get(sc.get('target_port_source'), '')
+        _ps = {'websites_port': 'cfg', 'arm_log': 'log', 'container_log': 'log'}.get(sc.get('target_port_source'), '')
         lines.append(f"{r['sidecar_status']:17} {sc.get('container_mode',''):13} "
                      f"{sc.get('technology_hint','') or '?':8} {(_p + ('(' + _ps + ')' if _ps else '')):11} "
                      f"{sc.get('sku_tier','') or '?':10} {r['subscription_name']}/{r['name']}")
