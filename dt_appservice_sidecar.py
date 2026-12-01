@@ -304,6 +304,82 @@ def _app_log_sections(text):
     return "\n".join(out)
 
 
+# ----------------------------------------------------------------- diagnose
+# Classify what actually happened to the agent, read from the container log over ARM
+# (works when SCM/Kudu is IP-restricted). Answers the "deploy said success but nothing in
+# Dynatrace" question at fleet scale without touching a single app.
+
+_DIAG_RULES = [
+    # (verdict, severity, needles, hint)
+    ("UNSUPPORTED-RUNTIME", "bad",
+     ("unsupported .net", "disabling oneagent", "unsupported runtime version"),
+     "agent injected but DECLINED this runtime version — use OTel for this app"),
+    ("FAIL-OPEN (agent not obtained)", "bad",
+     ("oneagent unavailable",),
+     "the wrapper/bootstrapper could not download the agent — check PaaS token scope "
+     "(InstallerDownload), DT_ENDPOINT, and egress from the app to Dynatrace"),
+    ("ORYX-GEN-FAILED", "bad",
+     ("oryx gen failed",),
+     "the Oryx-preserving wrapper could not regenerate the launch command"),
+    ("PRELOAD-MISSING", "bad",
+     ("cannot be preloaded",),
+     "LD_PRELOAD points at an agent that is not on disk (agent never landed, or /home was wiped)"),
+    ("CONNECTED", "ok",
+     ("connected to https://", "/communication"),
+     "agent loaded and connected to Dynatrace"),
+    ("AGENT-LOADED (connection unconfirmed)", "warn",
+     ("[dt-fleet] oneagent", "oneagent has been successfully deployed", "unpacking to",
+      "liboneagentproc"),
+     "agent present but no connection line yet — cold app, or egress to Dynatrace blocked"),
+]
+
+
+# Evidence that the log window actually covers a container start. Without one of these we
+# cannot conclude anything from the ABSENCE of Dynatrace markers — the ARM endpoint often
+# returns a stale or partial log (observed: a weeks-old file, or only the SCM heartbeat).
+_BOOT_MARKERS = ("starting container", "docker run", "pulling image", "app service on linux",
+                 "initiating warmup", "initialized successfully", "oryx")
+
+
+def diagnose_from_log(text):
+    """(verdict, severity, hint, evidence) from a container log. Conservative by design:
+    only reports a failure when the log proves one; otherwise says so."""
+    app_text = _app_log_sections(text)          # drop the SCM/Kudu container's own log
+    t = (app_text or "").lower()
+    if not t.strip():
+        return ("NO-APP-LOG", "warn",
+                "ARM returned no APP container log (only SCM/heartbeat, or logging is off) "
+                "— cannot diagnose from logs; use `verify` for the authoritative check", "")
+    for verdict, sev, needles, hint in _DIAG_RULES:
+        for n in needles:
+            if n in t:
+                line = next((l.strip() for l in (app_text or "").splitlines()
+                             if n in l.lower()), "")
+                return verdict, sev, hint, line[:160]
+    # No Dynatrace markers. That only means something if this log actually covers a boot.
+    if any(b in t for b in _BOOT_MARKERS):
+        # Deliberately a WARN, not a failure: on the sidecar path the bootstrapper writes to
+        # the SIDECAR container's stream (and the agent only logs to stdout when
+        # DT_LOGSTREAM is set), so the main container's log can legitimately be silent on a
+        # perfectly instrumented app. Confirmed live on an app that verify reports CONFIRMED.
+        return ("NO-DT-MARKERS-IN-APP-LOG", "warn",
+                "this boot shows no Dynatrace markers in the APP container log. For code "
+                "apps that means the wrapper did not run; for SIDECAR (container) apps the "
+                "bootstrapper logs to the sidecar's own stream, so this may be normal — "
+                "`verify` is authoritative", "")
+    return ("INCONCLUSIVE (no boot in log window)", "warn",
+            "the returned log does not cover a container start (stale or partial window), "
+            "so the absence of Dynatrace markers proves nothing — restart the app and re-run, "
+            "or use `verify` for the authoritative check", "")
+
+
+def diagnose_one(app):
+    txt = arm_container_logs(app)
+    verdict, sev, hint, evidence = diagnose_from_log(txt)
+    return {"name": app["name"], "verdict": verdict, "severity": sev,
+            "hint": hint, "evidence": evidence, "log_chars": len(txt or "")}
+
+
 def detect_target_port(app, settings):
     """Determine the container's listening port without asking the operator.
     Returns (port_str, source) — source in {websites_port, container_log, ""}.
@@ -1084,7 +1160,7 @@ def build_parser():
         prog="dt_appservice_sidecar.py",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("action", nargs="?", default="assess",
-                   choices=["assess", "deploy", "verify", "uninstall", "update"],
+                   choices=["assess", "deploy", "verify", "uninstall", "update", "diagnose"],
                    help="assess (container sidecar-readiness, DEFAULT) | deploy/verify/uninstall/update (Phase 2/3)")
     # scope (reused from the core tool's semantics)
     p.add_argument("--subscription", "--subscription-filter", dest="subscription",
@@ -1145,6 +1221,40 @@ def build_parser():
     p.add_argument("--yes", action="store_true")
     p.add_argument("--what-if", action="store_true")
     return p
+
+
+def _run_diagnose(args):
+    """Fleet-wide: pull each app's container log over ARM and report what happened to the
+    agent. Read-only, no SCM/Kudu needed, and it covers code AND container apps."""
+    subs = core.resolve_subscriptions(args)
+    records = core.build_app_records(args, subs)
+    apps = [r for r in records if r.get("is_linux") and not r.get("is_function")]
+    log(f"[diagnose] {len(apps)} Linux app(s) — reading container logs over ARM...")
+    if not apps:
+        return
+    workers = max(1, args.parallel) if core.USE_REST else 1
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(diagnose_one, apps):
+            rows.append(res)
+    order = {"bad": 0, "warn": 1, "ok": 2}
+    rows.sort(key=lambda r: (order.get(r["severity"], 3), r["name"]))
+    mark = {"ok": "OK  ", "warn": "WARN", "bad": "FAIL"}
+    print("\nDT Fleet — agent diagnosis (from container logs via ARM)")
+    print("=" * 78)
+    for r in rows:
+        print(f"  [{mark.get(r['severity'],'?')}] {r['verdict']:38} {r['name']}")
+        if r["severity"] != "ok":
+            print(f"         -> {r['hint']}")
+            if r["evidence"]:
+                print(f"         |  {r['evidence']}")
+    counts = {}
+    for r in rows:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    print("\n  summary: " + ", ".join(f"{v}={n}" for v, n in sorted(counts.items())))
+    bad = [r for r in rows if r["severity"] == "bad"]
+    if bad:
+        print(f"  {len(bad)} app(s) need attention — see the hints above.")
 
 
 def _load_tech_map(path):

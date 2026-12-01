@@ -188,7 +188,7 @@ def build_parser():
     p = argparse.ArgumentParser(prog="dt_appservice.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("action", nargs="?", default="assess",
-                   choices=["assess", "deploy", "verify", "uninstall", "update"])
+                   choices=["assess", "deploy", "verify", "uninstall", "update", "diagnose"])
     # scope / client
     p.add_argument("--subscription", "--subscription-filter", dest="subscription", action="append", metavar="GUID|NAME")
     p.add_argument("--all-subscriptions", action="store_true")
@@ -264,6 +264,10 @@ def main():
         (code_apps if route == "code" else container_apps if route == "container" else skipped).append(r)
     log(f"[route] {len(records)} app(s): {len(code_apps)} code, {len(container_apps)} container, "
         f"{len(skipped)} skipped")
+
+    if args.action == "diagnose":
+        # Works for code AND container apps — same log source, no SCM needed.
+        return side._run_diagnose(args)
 
     if args.action == "update":
         log("[update] applies to sidecar (container) apps only...")
