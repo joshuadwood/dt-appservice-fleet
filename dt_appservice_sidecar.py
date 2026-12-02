@@ -699,6 +699,23 @@ def _effective_tech(app, args, warn=False):
 _REG_CREDS_CACHE = {}
 
 
+def _password_from_stdin(args):
+    """Read the registry password from stdin so it never lands in argv (visible in `ps`)
+    or shell history. Used with --registry-password-stdin."""
+    if not getattr(args, "registry_password_stdin", False):
+        return ""
+    if getattr(args, "_stdin_pw", None) is not None:
+        return args._stdin_pw
+    import getpass
+    try:
+        pw = (getpass.getpass("Registry password (input hidden): ") if sys.stdin.isatty()
+              else sys.stdin.readline().rstrip("\n"))
+    except Exception:  # noqa: BLE001
+        pw = ""
+    args._stdin_pw = pw
+    return pw
+
+
 def load_registry_creds(args):
     """Registry pull credentials for a converted MAIN container, in priority order:
       1. --registry-user / --registry-password (explicit, e.g. materialized inline)
@@ -708,7 +725,7 @@ def load_registry_creds(args):
     Vault at deploy time and kept OUT of git (see .gitignore); the value is never logged.
     Typical fleet use: one shared JFrog user/password covers every app."""
     u = getattr(args, "registry_user", None)
-    p = getattr(args, "registry_password", None)
+    p = getattr(args, "registry_password", None) or _password_from_stdin(args)
     if u and p:
         return u, p
     path = getattr(args, "registry_creds_file", None)
@@ -1375,6 +1392,10 @@ def build_parser():
     p.add_argument("--target-port", help="container port for the converted main site-container (overrides auto-detection)")
     p.add_argument("--registry-user", help="registry username for the converted MAIN container (when the app's DOCKER_REGISTRY_SERVER_* creds can't be carried, e.g. a Key Vault reference)")
     p.add_argument("--registry-password", help="registry password for the converted MAIN container (pairs with --registry-user)")
+    p.add_argument("--registry-password-stdin", action="store_true",
+                   help="read the registry password from stdin (prompt or pipe) instead of "
+                        "argv — keeps it out of `ps` output and shell history. Pairs with "
+                        "--registry-user.")
     p.add_argument("--resolve-kv-creds", action="store_true",
                    help="read the app's own DOCKER_REGISTRY_SERVER_* settings and auto-resolve "
                         "any @Microsoft.KeyVault(...) reference from Key Vault using your az "

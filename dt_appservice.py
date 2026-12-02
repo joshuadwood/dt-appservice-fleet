@@ -238,6 +238,7 @@ def build_parser():
     p.add_argument("--default-target-port", help="fleet fallback port when the container port cannot be auto-detected")
     p.add_argument("--registry-user", help="registry username for a converted MAIN container (when the app's creds can't be carried)")
     p.add_argument("--registry-password", help="registry password for a converted MAIN container")
+    p.add_argument("--registry-password-stdin", action="store_true", help="read the registry password from stdin instead of argv (keeps it out of ps/history)")
     p.add_argument("--resolve-kv-creds", action="store_true", help="auto-resolve the app's @Microsoft.KeyVault(...) registry credentials from Key Vault using your az identity")
     p.add_argument("--registry-creds-file", metavar="FILE", help='JSON file with registryUser/registryPassword (populate from Key Vault; gitignored)')
     p.add_argument("--include-slots", action="store_true"); p.add_argument("--prune-old-versions", action="store_true")
