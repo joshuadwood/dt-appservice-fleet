@@ -1304,6 +1304,24 @@ STARTUP_WRAPPER_ORYX = (
 # Runtimes for which we trust the Oryx-preserving path. Node + Python are log-confirmed.
 ORYX_PRESERVE_RUNTIMES = {"nodejs", "python"}
 
+# One-shot wrapper used by `update` on the code path: deletes the pinned /home agent and
+# re-installs the CURRENT one, then launches the app (explicit START_APP_CMD, else Oryx).
+# Only set for the refresh boot; deploy/update restores the steady state afterwards.
+# (Azure caps AppCommandLine at 1024 chars.)
+STARTUP_WRAPPER_REFRESH = (
+    'D=/home/dynatrace; rm -rf $D; '
+    'wget --no-check-certificate -O /tmp/dt-i.sh '
+    '"$DT_ENDPOINT/api/v1/deployment/installer/agent/unix/paas-sh/latest'
+    '?Api-Token=$DT_API_TOKEN&flavor=$DT_FLAVOR&include=$DT_INCLUDE&arch=x86" '
+    '&& sh /tmp/dt-i.sh $D; '
+    'L=$(find $D -name liboneagentproc.so 2>/dev/null|head -1); '
+    '[ -n "$L" ] && { echo "[dt-fleet] refreshed OneAgent $L"; export LD_PRELOAD="$L"; } '
+    '|| echo "[dt-fleet] OneAgent refresh failed; fail-open"; '
+    '[ -n "$START_APP_CMD" ] && exec $START_APP_CMD; '
+    'G=/home/dt-oryx.sh; oryx create-script -appPath /home/site/wwwroot -output $G '
+    '&& exec bash $G; exit 1'
+)
+
 DT_MARKER = "dt-oneagent-install.sh"
 
 # Deterministic path of the PaaS-installed agent when the resilient wrapper installs to
@@ -1641,6 +1659,109 @@ def deploy_one(app, creds, args):
     return result
 
 
+def agent_version_on_home(app):
+    """Installed agent version from the PaaS install tree
+    (/home/dynatrace/dynatrace/oneagent/agent/bin/<version>/). "" when unreadable."""
+    raw = kudu_get(app, "dynatrace/dynatrace/oneagent/agent/bin/")
+    if not raw:
+        return ""
+    try:
+        vers = [x.get("name", "") for x in json.loads(raw)
+                if re.match(r"^\d+\.\d+\.\d+\.\d{8}-\d{6}$", x.get("name", ""))]
+        return sorted(vers)[-1] if vers else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def wait_agent_refreshed(app, timeout=240):
+    """Wait for a refresh boot to actually replace the agent: first the existing .so must
+    DISAPPEAR (the refresh wrapper's `rm -rf`), then the new one must APPEAR. Waiting only
+    for "present" is wrong — the OLD agent is still on /home right after the restart is
+    issued, so it returns instantly and the refresh gets cut short.
+    True = refreshed, False = timed out, None = cannot observe (SCM blocked)."""
+    if _agent_on_home(app) is None:
+        log(f"    [{app['name']}] (SCM unreadable — waiting {timeout}s blind for the refresh)",
+            err=True)
+        time.sleep(timeout)
+        return None
+    half, waited = max(30, timeout // 3), 0
+    gone = False
+    while waited < half:                       # phase 1: old agent removed
+        if _agent_on_home(app) is False:
+            gone = True
+            break
+        time.sleep(10); waited += 10
+    if not gone:
+        vlog(f"[{app['name']}] refresh: never observed the old agent being removed")
+    while waited < timeout:                    # phase 2: new agent installed
+        if _agent_on_home(app) is True:
+            return True
+        time.sleep(10); waited += 10
+    return False
+
+
+def update_one(app, creds, args):
+    """Refresh a PINNED /home agent on the code path. --resilient / --preserve-oryx /
+    --leave-startup-command skip the download when an agent already exists, so the version
+    never moves. This boots once under a refresh wrapper that deletes and re-installs the
+    current agent, then restores the app's steady state."""
+    name, rg = app["name"], app["resource_group"]
+    result = {"name": name, "rg": rg, "status": "", "detail": ""}
+    settings = app.get("app_settings", {}) or {}
+    existing = (app.get("startup_command") or "").strip()
+    preload_mode = bool(settings.get("DT_FLEET_PRELOAD"))
+    if not (settings.get("DT_ENDPOINT") or preload_mode or _looks_instrumented(existing)):
+        result["status"] = "skipped"
+        result["detail"] = "not instrumented by this tool (nothing to update)"
+        return result
+    if args.what_if:
+        result["status"] = "would-update"
+        result["detail"] = ("refresh /home agent (delete + reinstall current), then restore "
+                            + ("original startup command + LD_PRELOAD" if preload_mode
+                               else "the installer wrapper"))
+        return result
+    # steady state to restore after the refresh boot
+    orig_cmd = settings.get("DT_FLEET_ORIG_STARTUP", "") if preload_mode else existing
+    before = agent_version_on_home(app)
+    try:
+        if preload_mode:
+            # drop LD_PRELOAD first: it points at the .so we are about to delete, which
+            # would otherwise spam "cannot be preloaded" on every spawn during the refresh.
+            arm_delete_appsettings(app, ["LD_PRELOAD"])
+        log(f"    [{name}] 1/4 refresh wrapper (delete + reinstall current agent)...")
+        arm_set_startup(app, STARTUP_WRAPPER_REFRESH)
+        log(f"    [{name}] 2/4 restart (downloads the current agent)...")
+        arm_restart(app)
+        present = wait_agent_refreshed(app, timeout=getattr(args, "restart_wait", 45) + 195)
+        if present is False:
+            raise RuntimeError("refreshed agent did not appear on /home — steady state NOT "
+                               "restored yet; re-run update")
+        log(f"    [{name}] 3/4 restoring steady state...")
+        if preload_mode:
+            arm_set_startup(app, orig_cmd)
+            arm_set_appsettings(app, {"LD_PRELOAD": PRELOAD_LIB_HOME, "DT_FLEET_PRELOAD": "1"})
+        else:
+            arm_set_startup(app, STARTUP_WRAPPER_RESILIENT)
+        log(f"    [{name}] 4/4 restart (run under the refreshed agent)...")
+        arm_restart(app)
+        after = agent_version_on_home(app)
+        mode = "startup command preserved" if preload_mode else "resilient wrapper"
+        if before and after and before != after:
+            result["status"] = "updated"
+            result["detail"] = f"agent {before} -> {after}; {mode}"
+        elif before and after:
+            result["status"] = "already-current"
+            result["detail"] = f"agent already at {after} (re-installed, no version change); {mode}"
+        else:
+            result["status"] = "updated-unverified"
+            result["detail"] = ("refresh ran but the agent version could not be read "
+                                f"(SCM/Kudu blocked?) — verify with `verify`; {mode}")
+    except Exception as e:  # noqa: BLE001
+        result["status"] = "error"
+        result["detail"] = redact(str(e))
+    return result
+
+
 def uninstall_one(app, args):
     name, rg = app["name"], app["resource_group"]
     result = {"name": name, "rg": rg, "status": "", "detail": ""}
@@ -1671,6 +1792,8 @@ def uninstall_one(app, args):
         else:
             run_az(["webapp", "config", "appsettings", "delete", "--ids", app["id"],
                     "--setting-names", *keys, "-o", "none"], check=False)
+        if getattr(args, "purge_agent", False):
+            purge_agent_home(app)
         log(f"    [{name}] 3/3 restarting...")
         if USE_REST:
             arm_restart(app)
@@ -1736,6 +1859,35 @@ def app_http_ok(app, tries=3, delay=10):
             time.sleep(delay)
     vlog(f"[{app['name']}] health probe: app appears DOWN (last={last})")
     return False
+
+
+def kudu_command(app, command, cwd="/home"):
+    """Run a shell command in the app container via the Kudu command API (ARM bearer)."""
+    url = f"https://{scm_host(app)}/api/command"
+    body = json.dumps({"command": command, "dir": cwd}).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {arm_token(app.get('subscription_id'))}",
+        "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:  # noqa: BLE001
+        return {"Error": str(e)}
+
+
+def purge_agent_home(app):
+    """Delete /home/dynatrace so an uninstall actually reclaims the agent files. Needs
+    SCM/Kudu; when that is blocked we say so rather than pretend it worked."""
+    name = app["name"]
+    if _agent_on_home(app) is None:
+        log(f"    [{name}] purge: SCM/Kudu unreachable — agent files REMAIN under "
+            f"/home/dynatrace (delete them from the portal/SSH if required)", err=True)
+        return False
+    res = kudu_command(app, "rm -rf /home/dynatrace && echo PURGED")
+    ok = "PURGED" in str(res.get("Output", ""))
+    log(f"    [{name}] purge /home/dynatrace: {'done' if ok else 'FAILED: ' + str(res)[:90]}",
+        err=not ok)
+    return ok
 
 
 def _agent_on_home(app):
@@ -2020,7 +2172,7 @@ def notify(topic, title, message, tags="information_source"):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", nargs="?", default="assess",
-                   choices=["assess", "deploy", "uninstall", "verify"],
+                   choices=["assess", "deploy", "uninstall", "verify", "update"],
                    help="assess (dry run, default) | deploy | uninstall | verify (confirm injection from container logs)")
     # scope
     p.add_argument("--subscription", "--subscription-filter", dest="subscription",
@@ -2068,6 +2220,9 @@ def main():
                         "install boot), then restore the app's ORIGINAL startup command and inject via an "
                         "LD_PRELOAD app setting instead of a wrapper. Steady state = your exact command + "
                         "LD_PRELOAD + agent on /home. Implies /home persistence.")
+    p.add_argument("--purge-agent", action="store_true",
+                   help="uninstall: also delete /home/dynatrace (the staged agent files). "
+                        "Needs SCM/Kudu; warns if unreachable.")
     p.add_argument("--env-tag", default="demo", help="value for DT_TAGS env=")
     p.add_argument("--service-name", help="OTEL_SERVICE_NAME for the Dynatrace service entity; supports {name}/{rg}/{sub} placeholders (default: the app's site name)")
     p.add_argument("--otel-resource-attributes", help="OTEL_RESOURCE_ATTRIBUTES, e.g. 'service.namespace=retail,deployment.environment=prod'")
@@ -2224,7 +2379,7 @@ def main():
             reason = ("nothing actionable — candidates are already instrumented "
                       "(use --force) or their state is unknown (re-run)")
         else:
-            reason = "no instrumented apps found to uninstall"
+            reason = f"no instrumented apps found to {args.mode}"
         raise SystemExit(f"no apps to {args.mode} — {reason}")
 
     if not args.yes and not args.what_if:
@@ -2238,7 +2393,12 @@ def main():
                f"{args.mode} on {len(actionable)} app(s).", tags="gear")
 
     def _run_one(r):
-        res = deploy_one(r, creds, args) if args.mode == "deploy" else uninstall_one(r, args)
+        if args.mode == "deploy":
+            res = deploy_one(r, creds, args)
+        elif args.mode == "update":
+            res = update_one(r, creds, args)
+        else:
+            res = uninstall_one(r, args)
         # Checkpoint each app immediately so an interruption loses at most one app.
         if args.state_file and not args.what_if:
             append_state(args.state_file, r, res)
@@ -2269,7 +2429,9 @@ def main():
                 log(f"[{args.mode}] ({done}/{total_n}) {res['name']} -> {res['status']}: {res['detail']}")
                 results.append(res)
 
-    ok = sum(1 for x in results if x["status"] in ("deployed", "uninstalled", "would-deploy", "would-uninstall"))
+    ok = sum(1 for x in results if x["status"] in ("deployed", "uninstalled", "updated",
+             "already-current", "updated-unverified",
+             "would-deploy", "would-uninstall", "would-update"))
     log(f"\n[{args.mode}] done: {ok}/{len(results)} succeeded")
     for x in results:
         if x["status"] in ("error", "needs-input"):

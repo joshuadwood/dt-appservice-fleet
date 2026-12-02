@@ -1047,6 +1047,8 @@ def sidecar_uninstall_one(app, args, force_revert=False):
             core.arm_set_appsettings(app, restore)
         app["_revert_note"] = reverted
         log(f"    [{name}] 3/4 restart...")
+        if getattr(args, "purge_agent", False):
+            core.purge_agent_home(app)
         core.arm_restart(app)
         pruned = prune_old_versions(app, keep=None) if getattr(args, "prune_old_versions", False) else 0
         tail = (f"; pruned {pruned} version dir(s)" if pruned
@@ -1303,6 +1305,7 @@ def build_parser():
     p.add_argument("--revert-conversion", action="store_true", help="uninstall: also restore a converted app back to its original DOCKER| mode")
     p.add_argument("--include-slots", action="store_true", help="also apply to every deployment slot (default: production only)")
     p.add_argument("--keyvault-ref", metavar="VAULT", help="store DT_TENANTTOKEN as a Key Vault reference: creates/updates a secret in <VAULT> and writes @Microsoft.KeyVault(...). The app's managed identity must have secret get access.")
+    p.add_argument("--purge-agent", action="store_true", help="uninstall: also delete /home/dynatrace (all staged agent files). Needs SCM/Kudu.")
     p.add_argument("--prune-old-versions", action="store_true", help="update/uninstall: remove stale OneAgent version dirs under /home/dynatrace (keeps active; via Kudu — needs SCM reachable)")
     # deploy/verify controls
     p.add_argument("--force", action="store_true", help="re-apply to apps already carrying a Dynatrace sidecar")

@@ -240,6 +240,7 @@ def build_parser():
     p.add_argument("--registry-password", help="registry password for a converted MAIN container")
     p.add_argument("--registry-creds-file", metavar="FILE", help='JSON file with registryUser/registryPassword (populate from Key Vault; gitignored)')
     p.add_argument("--include-slots", action="store_true"); p.add_argument("--prune-old-versions", action="store_true")
+    p.add_argument("--purge-agent", action="store_true", help="uninstall: also delete /home/dynatrace (staged agent files); needs SCM/Kudu")
     p.add_argument("--keyvault-ref", metavar="VAULT")
     return p
 
@@ -273,7 +274,15 @@ def main():
         return side._run_diagnose(args)
 
     if args.action == "update":
-        log("[update] applies to sidecar (container) apps only...")
+        # Both paths support update now: containers get a new sidecar image tag; code apps
+        # get their pinned /home agent deleted and re-installed from paas-sh/latest.
+        if code_apps:
+            core.enrich_parallel(code_apps)
+            inst = [a for a in code_apps if a.get("dt_instrumented")]
+            log(f"[update] {len(inst)} code app(s) to refresh")
+            for a in inst:
+                r = core.update_one(a, None, args)
+                log(f"[code] {r['name']} -> {r['status']}: {r['detail']}")
         return _run_update(container_apps, args)
 
     if args.action == "assess":
