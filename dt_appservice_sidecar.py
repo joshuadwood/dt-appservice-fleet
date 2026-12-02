@@ -739,6 +739,60 @@ def load_registry_creds(args):
     return u, p
 
 
+_KV_SECRET_CACHE = {}
+
+
+def resolve_kv_secret(vault, name):
+    """Fetch a secret value with the caller's own az identity. Cached per (vault, secret)
+    so a fleet run hits Key Vault once, not once per app. Value is never logged."""
+    key = (vault, name)
+    if key in _KV_SECRET_CACHE:
+        return _KV_SECRET_CACHE[key]
+    try:
+        out = core.run_az(["keyvault", "secret", "show", "--vault-name", vault,
+                           "--name", name, "--query", "value", "-o", "tsv"], timeout=60)
+        val = (out if isinstance(out, str) else str(out or "")).strip()
+    except Exception as e:  # noqa: BLE001
+        log(f"[warn] could not read secret '{name}' from vault '{vault}': "
+            f"{redact(str(e)).splitlines()[-1][:110]} (need 'get' on the vault)", err=True)
+        val = ""
+    _KV_SECRET_CACHE[key] = val
+    return val
+
+
+def registry_creds_for(app, args):
+    """Registry pull credentials for this app, in priority order:
+      1. --registry-user / --registry-password
+      2. --registry-creds-file  /  creds.json registryUser+registryPassword
+      3. --resolve-kv-creds: read the app's OWN DOCKER_REGISTRY_SERVER_* settings and, when
+         a value is an @Microsoft.KeyVault(...) reference, fetch it from Key Vault with the
+         caller's az identity. Literal values are used as-is.
+    Returns (user, password) or ("", "")."""
+    u, p = load_registry_creds(args)
+    if u and p:
+        return u, p
+    if not getattr(args, "resolve_kv_creds", False):
+        return "", ""
+    st = app.get("app_settings", {}) or {}
+    raw_u = st.get("DOCKER_REGISTRY_SERVER_USERNAME", "") or ""
+    raw_p = st.get("DOCKER_REGISTRY_SERVER_PASSWORD", "") or ""
+
+    def _val(raw, what):
+        if not raw:
+            return ""
+        v, n = parse_kv_ref(raw)
+        if v and n:
+            vlog(f"[{app['name']}] resolving registry {what} from Key Vault "
+                 f"(vault={v}, secret={n})")
+            return resolve_kv_secret(v, n)
+        if _KV_REF.search(raw):              # a reference we could not parse
+            log(f"[warn] [{app['name']}] registry {what} is a Key Vault reference that "
+                f"could not be parsed; pass --registry-{what} explicitly", err=True)
+            return ""
+        return raw                            # literal value
+    return _val(raw_u, "user"), _val(raw_p, "password")
+
+
 def _registry_auth_props(args):
     """Map --registry-auth to sitecontainer authType + identity fields."""
     ra = (args.registry_auth or "anonymous")
@@ -855,7 +909,7 @@ def sidecar_deploy_one(app, creds, conn, args):
         # port), log 'warn'/'info' so the operator sees them before the app is mutated.
         _have_port = (getattr(args, "target_port", None)
                       or getattr(args, "default_target_port", None))
-        _have_creds = all(load_registry_creds(args))
+        _have_creds = all(registry_creds_for(app, args))
         blocks = [m for code, sev, m in r.get("conversion_risks", [])
                   if sev == "block"
                   and not (code == "port" and _have_port)
@@ -1107,7 +1161,7 @@ def convert_legacy_to_sitecontainers(app, args):
     pwd = settings.get("DOCKER_REGISTRY_SERVER_PASSWORD")
     acr_mi = str(cp.get("acrUseManagedIdentityCreds", "")).lower() == "true"
     acr_id = cp.get("acrUserManagedIdentityId") or ""
-    ov_u, ov_p = load_registry_creds(args)
+    ov_u, ov_p = registry_creds_for(app, args)
     if ov_u and ov_p:                       # explicit override wins
         props.update(authType="UserCredentials", userName=ov_u, passwordSecret=ov_p)
     elif user and pwd and not str(pwd).strip().lower().startswith("@microsoft.keyvault"):
@@ -1300,6 +1354,10 @@ def build_parser():
     p.add_argument("--target-port", help="container port for the converted main site-container (overrides auto-detection)")
     p.add_argument("--registry-user", help="registry username for the converted MAIN container (when the app's DOCKER_REGISTRY_SERVER_* creds can't be carried, e.g. a Key Vault reference)")
     p.add_argument("--registry-password", help="registry password for the converted MAIN container (pairs with --registry-user)")
+    p.add_argument("--resolve-kv-creds", action="store_true",
+                   help="read the app's own DOCKER_REGISTRY_SERVER_* settings and auto-resolve "
+                        "any @Microsoft.KeyVault(...) reference from Key Vault using your az "
+                        "identity (needs secret 'get'). Avoids passing credentials by hand.")
     p.add_argument("--registry-creds-file", metavar="FILE", help='JSON file with {"registryUser": "...", "registryPassword": "..."} — populate it from Key Vault at deploy time; keep it out of git (gitignored). One shared credential can cover the whole fleet.')
     p.add_argument("--default-target-port", help="fleet fallback: port to use for apps where the container port cannot be auto-detected")
     p.add_argument("--revert-conversion", action="store_true", help="uninstall: also restore a converted app back to its original DOCKER| mode")

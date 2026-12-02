@@ -520,8 +520,19 @@ for *app settings*) but **cannot be resolved by a sitecontainer** — passing it
 yields `Image pull failed with forbidden or unauthorized` and takes the app down. The tool
 therefore **blocks** that conversion rather than breaking the app.
 
-Supply the credential at deploy time instead (one shared registry account usually covers
-the whole fleet):
+**Easiest: let the tool resolve it.** `--resolve-kv-creds` reads the app's own
+`DOCKER_REGISTRY_SERVER_*` settings and fetches any `@Microsoft.KeyVault(...)` value from
+Key Vault with your `az` identity (needs secret `get`), caching per vault+secret so a
+fleet run hits Key Vault once:
+
+```bash
+python3 dt_appservice.py deploy --subscription <sub> --rest --yes \
+    --allow-convert --enable-storage --resolve-kv-creds \
+    --verify --rollback-on-fail
+```
+
+Or supply the credential yourself (one shared registry account usually covers the whole
+fleet):
 
 ```bash
 cp registry-creds.example.json registry-creds.json && chmod 600 registry-creds.json
