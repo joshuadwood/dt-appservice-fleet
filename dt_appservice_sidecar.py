@@ -742,6 +742,22 @@ def load_registry_creds(args):
 _KV_SECRET_CACHE = {}
 
 
+def _az_error_summary(exc, limit=220):
+    """The INFORMATIVE part of an az failure. Taking the last line is wrong — az prints a
+    JSON error body whose last line is just '}', which hides the actual reason."""
+    txt = redact(str(exc))
+    lines = [l.strip() for l in txt.splitlines() if l.strip()]
+    # prefer a line that actually states the problem
+    for needle in ("ERROR:", "not authorized", "does not have", "AccessDenied",
+                   "denied", "\"message\"", "message", "Forbidden", "forbidden",
+                   "Unauthorized", "not found", "NotFound", "Caller"):
+        for l in lines:
+            if needle in l and len(l) > 12:
+                return l[:limit]
+    meaningful = [l for l in lines if l not in ("{", "}", "[", "]") and len(l) > 3]
+    return (meaningful[-1] if meaningful else (lines[0] if lines else "unknown error"))[:limit]
+
+
 def resolve_kv_secret(vault, name):
     """Fetch a secret value with the caller's own az identity. Cached per (vault, secret)
     so a fleet run hits Key Vault once, not once per app. Value is never logged."""
@@ -754,7 +770,12 @@ def resolve_kv_secret(vault, name):
         val = (out if isinstance(out, str) else str(out or "")).strip()
     except Exception as e:  # noqa: BLE001
         log(f"[warn] could not read secret '{name}' from vault '{vault}': "
-            f"{redact(str(e)).splitlines()[-1][:110]} (need 'get' on the vault)", err=True)
+            f"{_az_error_summary(e)}", err=True)
+        log(f"         common causes: the vault uses RBAC and your identity lacks "
+            f"'Key Vault Secrets User'; an access-policy vault without a 'get' policy for "
+            f"you; the vault's firewall/private endpoint blocks this host; or you are "
+            f"logged into a different tenant. Check: "
+            f"az keyvault secret show --vault-name {vault} --name {name}", err=True)
         val = ""
     _KV_SECRET_CACHE[key] = val
     return val
