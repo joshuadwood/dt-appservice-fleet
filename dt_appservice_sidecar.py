@@ -1122,8 +1122,22 @@ def sidecar_uninstall_one(app, args, force_revert=False):
             remove.append("DT_FLEET_ORIG_APPINSIGHTS")
         # optional: revert a sitecontainers conversion back to the original DOCKER| mode
         reverted = ""
-        if (force_revert or getattr(args, "revert_conversion", False)) \
-                and settings.get("DT_FLEET_ORIG_LINUXFX"):
+        _want_revert = force_revert or getattr(args, "revert_conversion", False)
+        if _want_revert and not settings.get("DT_FLEET_ORIG_LINUXFX"):
+            # Asked to revert but we have no stashed original: the app was converted by a
+            # run whose stash is gone (or converted outside this tool). Silently skipping
+            # leaves the app in sitecontainers mode — say so and give the manual fallback.
+            cur_fx = ""
+            cfg = core.arm_resource("GET", app["id"], "/config/web",
+                                    subscription=app["subscription_id"])
+            if isinstance(cfg, dict):
+                cur_fx = (cfg.get("properties", {}) or {}).get("linuxFxVersion", "")
+            if str(cur_fx).lower() == "sitecontainers":
+                log(f"    [{name}] WARNING: --revert-conversion requested but no "
+                    f"DT_FLEET_ORIG_LINUXFX stash exists, so the app is STILL in "
+                    f"sitecontainers mode. Revert it with: az webapp sitecontainers convert "
+                    f"--mode docker -g {rg} -n {name}", err=True)
+        if _want_revert and settings.get("DT_FLEET_ORIG_LINUXFX"):
             orig_fx = settings["DT_FLEET_ORIG_LINUXFX"]
             log(f"    [{name}] reverting conversion -> linuxFxVersion='{orig_fx}'...")
             core.arm_resource("PATCH", app["id"], "/config/web",
