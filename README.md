@@ -573,6 +573,20 @@ and is preferred where available.
   `unsupported-runtime`; that was a scoping assumption, not a platform limit, and it has
   been removed. Verified against bootstrapper v1.4.3 — see
   [Python containers + the sidecar](docs/python-containers-sidecar.md).)
+- **The application server is irrelevant to tracing; the framework is what matters.**
+  The `python` code module ships sensors for `django flask fastapi starlette tornado
+  sanic falcon bottle aiohttp_server`, plus protocol-level `wsgi`/`asgi` sensors — and
+  **no sensor for gunicorn, uvicorn or hypercorn**, because none is needed. Measured on
+  eight live container App Services (framework × server matrix, §11 of the Python doc):
+
+  | Framework | Server | Result |
+  |---|---|---|
+  | FastAPI | uvicorn / gunicorn+UvicornWorker / hypercorn | ✅ traced, all three |
+  | Flask | gunicorn (sync, 2 workers) | ✅ traced, incl. forked workers |
+  | Django | gunicorn | ✅ traced |
+  | Starlette | uvicorn | ✅ traced |
+  | Dash | gunicorn | ✅ traced (as Flask — Dash is Flask underneath) |
+  | Streamlit | own Tornado server | ⚠️ process + page loads only (websocket UI) |
 - **`--technology` is a free-form filter, not an enum.** An unknown value is not rejected:
   the bootstrapper copies nothing, logs `technology not found`, stays alive, and the app
   comes up **healthy and uninstrumented**. Valid values: `java dotnet go nodejs php python`.

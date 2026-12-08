@@ -952,6 +952,31 @@ def _agent_laid_down(app):
         return False
 
 
+def _agent_deployed_per_log(app):
+    """Second, independent signal that the agent landed: the bootstrapper's own success
+    line in the platform container log, read over ARM.
+
+    Why this matters:
+      * It works when SCM/Kudu is IP-restricted -- exactly the environments where the
+        filesystem check returns None and we would otherwise sleep blind.
+      * It closes a race: the Kudu poll runs every 15s, so the agent can land moments
+        after the last poll and before the deadline, which previously failed a deploy
+        that had in fact succeeded (observed 01:25:25 deploy vs 01:25:36 give-up).
+
+    Returns True (deployed), False (log readable, no success line), None (no log)."""
+    txt = arm_container_logs(app)
+    if not txt:
+        return None
+    tail = txt.splitlines()[-500:]
+    ok = bad = -1
+    for i, ln in enumerate(tail):
+        if "OneAgent has been successfully deployed" in ln:
+            ok = i
+        elif "OneAgent deployment has failed" in ln:
+            bad = i
+    return ok > bad if ok >= 0 else False
+
+
 def _warm_up(app, tries=2):
     """Send a request to the app's public URL to FORCE its containers to start.
 
@@ -976,10 +1001,9 @@ def _wait_sidecar(app, args):
     --sidecar-wait; falls back to a blind sleep only when SCM/Kudu is unreachable.
     Returns True (agent present), False (timed out), or None (couldn't check)."""
     name = app["name"]
-    if _agent_laid_down(app) is None:   # SCM blocked -> can't poll, sleep blind
-        log(f"    [{name}] (SCM unreadable — waiting {args.sidecar_wait}s blind, verify will confirm)")
-        time.sleep(args.sidecar_wait)
-        return None
+    fs_readable = _agent_laid_down(app) is not None
+    if not fs_readable:
+        log(f"    [{name}] (SCM unreadable — polling the bootstrapper's log over ARM instead)")
     always_on = bool(app.get("sidecar", {}).get("always_on"))
     if not always_on:
         log(f"    [{name}] alwaysOn=false — sending a warm-up request so the containers "
@@ -988,14 +1012,26 @@ def _wait_sidecar(app, args):
     deadline = args.sidecar_wait
     waited = 0
     while waited < deadline:
-        if _agent_laid_down(app) is True:
+        if fs_readable and _agent_laid_down(app) is True:
             log(f"    [{name}] agent laid down after ~{waited}s")
+            return True
+        if _agent_deployed_per_log(app) is True:
+            log(f"    [{name}] bootstrapper reports the agent deployed (after ~{waited}s, via ARM log)")
             return True
         step = min(15, deadline - waited)
         time.sleep(step)
         waited += step
         if not always_on and waited % 60 < 15:
             _warm_up(app, tries=1)   # keep an Always-On-off site awake while we wait
+    # Final check before failing: the agent may have landed between the last poll and
+    # the deadline. Re-read both signals once rather than fail a deploy that worked.
+    if (fs_readable and _agent_laid_down(app) is True) or _agent_deployed_per_log(app) is True:
+        log(f"    [{name}] agent confirmed on the final check (landed near the deadline)")
+        return True
+    if not fs_readable and _agent_deployed_per_log(app) is None:
+        log(f"    [{name}] neither /home nor the container log is readable — cannot confirm; "
+            f"verify will tell the truth", err=True)
+        return None
     log(f"    [{name}] WARNING: agent not yet on /home after {deadline}s "
         f"(bootstrapper slow — try a larger --sidecar-wait or a specific --technology); "
         f"verify will tell the truth", err=True)
@@ -1664,7 +1700,7 @@ def build_parser():
     p.add_argument("--ignore-missing-agent", action="store_true", help="proceed even if the agent never appeared on /home (NOT recommended: the app starts healthy but uninstrumented)")
     p.add_argument("--sidecar-debug", action="store_true", help="add --debug to the bootstrapper startUpCommand so its own errors reach the container log")
     p.add_argument("--postflight-wait", type=int, default=60, help="seconds after the final restart before checking whether the sidecar killed the site (default 60)")
-    p.add_argument("--sidecar-wait", type=int, default=180, help="seconds to wait for the bootstrapper before LD_PRELOAD+restart")
+    p.add_argument("--sidecar-wait", type=int, default=360, help="seconds to wait for the bootstrapper before LD_PRELOAD+restart")
     p.add_argument("--no-sidecar-wait", action="store_true", help="skip the bootstrap wait and rely on verify")
     p.add_argument("--restart-wait", type=int, default=45, help="seconds to wait after the instrument restart")
     # approved config changes (behavioral — off by default)

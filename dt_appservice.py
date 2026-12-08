@@ -232,7 +232,7 @@ def build_parser():
     p.add_argument("--registry-auth", default="anonymous")
     p.add_argument("--technology"); p.add_argument("--technology-map")
     p.add_argument("--network-zone")
-    p.add_argument("--sidecar-wait", type=int, default=180); p.add_argument("--no-sidecar-wait", action="store_true")
+    p.add_argument("--sidecar-wait", type=int, default=360); p.add_argument("--no-sidecar-wait", action="store_true")
     p.add_argument("--sidecar-debug", action="store_true", help="add --debug to the bootstrapper startUpCommand so its own errors reach the container log")
     p.add_argument("--postflight-wait", type=int, default=60, help="seconds after the final restart before checking whether the sidecar killed the site")
     p.add_argument("--enable-storage", action="store_true"); p.add_argument("--allow-alpine", action="store_true")

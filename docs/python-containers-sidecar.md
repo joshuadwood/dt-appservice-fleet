@@ -324,3 +324,109 @@ And for anything you intend to keep instrumented:
 ```bash
 az webapp config set -g <rg> -n <app> --always-on true
 ```
+
+---
+
+## 10. What OneAgent actually instruments in Python
+
+Two independent sources, which agree.
+
+### A. Dynatrace technology-support page (official)
+
+| Framework | Minimum version |
+|---|---|
+| Bottle | 0.11+ |
+| Django | 1.8+ (incl. Django REST framework) |
+| Falcon | 4.0+ |
+| FastAPI | 0.44+ |
+| Flask | 1.1.2+ |
+| Sanic | 22.12+ |
+| Starlette | 0.12+ |
+| Tornado | 6.0+ |
+| aiohttp Server | 3.6.1+ |
+| Azure Functions | 1.21+ |
+
+Not listed: Streamlit, Dash, Pyramid, **gunicorn, uvicorn, hypercorn**.
+
+### B. The shipped code module (authoritative)
+
+`--technology=python` lays down `.../any/python/_oneagentpython/sensors/libs/`, one
+directory per instrumented library. Verified on 1.337.92:
+
+```
+aiohttp_client  aiohttp_server  azure  azure_eventhub  azure_functions  botocore
+bottle  celery  confluent_kafka  django  falcon  fastapi  flask  gevent_greenlet
+grpcio  httpx  kafka_python  kombu  langchain  mysqlclient  oneagentsdk  openai
+opentelemetry  oracledb  pika  psycopg2  pymongo  redis  requests  sanic
+sqlalchemy  starlette  structlog  tornado  urllib3
+```
+
+plus protocol-level sensors one directory up: **`wsgi.py`** and **`asgi.py`**.
+
+### What this means
+
+> **The application server is irrelevant to instrumentation.**
+> `gunicorn`, `uvicorn` and `hypercorn` appear **nowhere** in the module — there is no
+> sensor for them and none is needed. OneAgent hooks the **framework** (and, failing
+> that, the WSGI/ASGI callable). The server only determines *process shape* — whether
+> the agent reaches forked or async workers — which is what the lab below measures.
+
+Practical consequences:
+
+- Choosing gunicorn vs uvicorn vs hypercorn does **not** change whether you get traces.
+- A framework with no named sensor can still be traced through `wsgi.py` / `asgi.py`,
+  usually with coarser endpoint names.
+- **Dash** has no sensor of its own but is Flask-based, so the `flask` sensor applies.
+- **Streamlit** has no sensor of its own but runs on Tornado, so the `tornado` sensor
+  may apply — though Streamlit drives most interaction over websockets rather than
+  HTTP requests, so expect page loads rather than meaningful per-action traces.
+
+---
+
+## 11. Framework × server matrix — measured, not predicted
+
+Nine container App Services, Linux B2, private ACR, each converted from legacy `DOCKER|`
+to `sitecontainers` and instrumented with `--technology=python`. Traffic: ~10 rounds of
+`GET /`, `/health`, `POST/GET/PUT/DELETE /items`, `/slow`, `/boom`.
+
+| # | Framework | Server | Verdict | Reqs | Endpoints | Errors |
+|---|---|---|---|---|---|---|
+| 1 | FastAPI | uvicorn (standalone) | ✅ CONFIRMED | 103 | 9 | 10 |
+| 2 | FastAPI | gunicorn + 2 × UvicornWorker | ✅ CONFIRMED | 147 | 9 | 16 |
+| 3 | FastAPI | hypercorn (2 workers) | ✅ CONFIRMED | 179 | 9 | 22 |
+| 4 | Flask | gunicorn (sync, 2 workers) | ✅ CONFIRMED | 103 | 9 | 10 |
+| 5 | Django | gunicorn (sync, 2 workers) | ✅ CONFIRMED | 71 | 9 | 8 |
+| 6 | Starlette | uvicorn | ✅ CONFIRMED | 70 | 9 | 8 |
+| 7 | Dash | gunicorn | ✅ CONFIRMED | 81 | 10 | 8 |
+| 8 | Streamlit | own Tornado server | ⚠️ partial | 36 | 2 | 0 |
+| 9 | FastAPI (`tiangolo/uvicorn-gunicorn-fastapi`) | gunicorn+uvicorn | ✅ CONFIRMED | 78 | 3 | 0 |
+
+### Which sensor fired — proved by endpoint syntax
+
+Each framework's **native route syntax** appears in the endpoint name, which identifies
+the sensor beyond doubt:
+
+```
+Dash        DELETE /items/<int:iid>                      -> flask sensor   (Flask converters)
+Django      DELETE items/<int:iid>                       -> django sensor  (Django URL pattern)
+Starlette   DELETE /items/{iid:int}                      -> starlette      (Starlette routing)
+FastAPI     DELETE /items/{iid}                          -> fastapi        (FastAPI/OpenAPI path)
+            ... identical under uvicorn, gunicorn+UvicornWorker AND hypercorn
+Streamlit   GET ^/(?:healthz|_stcore/health)/?$          -> tornado        (Tornado regex routes)
+```
+
+### Conclusions
+
+- **The server does not matter.** gunicorn (sync), gunicorn + uvicorn workers, uvicorn
+  standalone and hypercorn all produce identical tracing for the same framework. There is
+  no sensor for any of them and none is needed.
+- **Forked workers are instrumented**, not just the master — gunicorn with `-w 2`
+  traces normally in both sync and uvicorn-worker modes.
+- **Dash needs nothing special.** It is Flask underneath and traces as Flask, including
+  its own `GET /<path:path>` asset route.
+- **Streamlit is only partially useful.** It is picked up via Tornado and gets its own
+  process group, but Streamlit drives interaction over **websockets**, so you see page
+  loads and health checks — not per-action traces. Treat it as "process + availability
+  monitored", not "request traced".
+- Django's root endpoint shows as `GET ` (empty path) — a cosmetic artifact of Django's
+  empty root route, not a failure.
