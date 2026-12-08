@@ -20,6 +20,7 @@ readiness. deploy/verify/uninstall/update are defined but gated as not-yet-imple
 Windows, and code/core apps are out of scope and ignored.
 """
 import argparse
+import base64
 import concurrent.futures
 import json
 import os
@@ -240,7 +241,10 @@ def sidecar_readiness(app, sidecar_name=DEFAULT_SIDECAR_NAME, tech_map=None):
     # conversion-risk inputs (used by _conversion_risks / the convert preflight)
     r["websites_port"] = settings.get("WEBSITES_PORT") or ""
     # Auto-detect the container port so a fleet doesn't need per-app log archaeology.
-    r["target_port"], r["target_port_source"] = detect_target_port(app, settings)
+    r["target_port"], r["target_port_source"] = detect_target_port(
+        app, settings, image=r.get("main_image", ""),
+        reg_user=settings.get("DOCKER_REGISTRY_SERVER_USERNAME") or "",
+        reg_pwd=settings.get("DOCKER_REGISTRY_SERVER_PASSWORD") or "")
     _ru = settings.get("DOCKER_REGISTRY_SERVER_URL") or ""
     _un = settings.get("DOCKER_REGISTRY_SERVER_USERNAME") or ""
     _pw = settings.get("DOCKER_REGISTRY_SERVER_PASSWORD") or ""
@@ -411,13 +415,157 @@ def diagnose_one(app):
             "hint": hint, "evidence": evidence, "log_chars": len(txt or "")}
 
 
-def detect_target_port(app, settings):
+# --- image-manifest port detection -------------------------------------------------
+# Reading the image's own ExposedPorts is the only non-invasive port source: unlike the
+# container log it needs no logging enabled, no restart and no SCM/Kudu access. It is a
+# *hint* though -- EXPOSE records the image author's intent, and an app that honours
+# $PORT may bind elsewhere -- so WEBSITES_PORT still wins and --target-port overrides.
+_IMG_PORT_CACHE = {}          # image ref -> port str ("" = known-unavailable)
+_REGISTRY_DEAD = set()        # hosts that timed out once; don't retry across a fleet
+_MANIFEST_ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+
+
+def _parse_image_ref(image):
+    """Split a container image reference into (registry_host, repository, reference).
+    Handles Docker Hub shorthand and digest refs. Returns (None, None, None) if unusable."""
+    if not image:
+        return None, None, None
+    ref = image.strip()
+    name, sep, tail = ref.partition("@")
+    if sep:
+        reference = "@" + tail                      # digest ref
+    else:
+        name, sep, tag = ref.rpartition(":")
+        # a ':' inside the host:port part is not a tag
+        if not sep or "/" in tag:
+            name, reference = ref, "latest"
+        else:
+            reference = tag
+    parts = name.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        host, repo = parts[0], "/".join(parts[1:])
+    else:                                            # Docker Hub
+        host = "index.docker.io"
+        repo = name if len(parts) > 1 else f"library/{name}"
+    if reference.startswith("@"):
+        reference = reference[1:]
+    return host, repo, reference
+
+
+def _registry_get(host, path, user, pwd, accept=None, timeout=8):
+    """GET a Docker Registry v2 path, handling both Basic and Bearer token auth.
+    Returns the response body as bytes, or None."""
+    url = f"https://{host}{path}"
+
+    def _attempt(hdrs):
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+
+    base = {"User-Agent": "dt-appservice-fleet"}
+    if accept:
+        base["Accept"] = accept
+    basic = ""
+    if user and pwd:
+        basic = base64.b64encode(f"{user}:{pwd}".encode()).decode()
+    try:
+        hdrs = dict(base)
+        if basic:
+            hdrs["Authorization"] = "Basic " + basic
+        return _attempt(hdrs)
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            return None
+        # Bearer token flow: the challenge names the realm/service/scope to ask for.
+        chal = e.headers.get("WWW-Authenticate", "") if e.headers else ""
+        if not chal.lower().startswith("bearer"):
+            return None
+        kv = dict(re.findall(r'(\w+)="([^"]*)"', chal))
+        realm = kv.get("realm")
+        if not realm:
+            return None
+        q = {k: v for k, v in (("service", kv.get("service")), ("scope", kv.get("scope"))) if v}
+        turl = realm + ("?" + urllib.parse.urlencode(q) if q else "")
+        treq = urllib.request.Request(turl, headers={"User-Agent": "dt-appservice-fleet"})
+        if basic:
+            treq.add_header("Authorization", "Basic " + basic)
+        try:
+            with urllib.request.urlopen(treq, timeout=timeout) as tr:
+                tj = json.loads(tr.read())          # read ONCE: a second read returns b""
+            tok = tj.get("token") or tj.get("access_token")
+        except Exception:  # noqa: BLE001
+            return None
+        if not tok:
+            return None
+        try:
+            hdrs = dict(base)
+            hdrs["Authorization"] = "Bearer " + tok
+            return _attempt(hdrs)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001 -- unreachable registry (VNet-internal, DNS, TLS)
+        _REGISTRY_DEAD.add(host)
+        return None
+
+
+def _image_exposed_port(image, user, pwd):
+    """Lowest exposed port from the image config's ExposedPorts, or "".
+
+    Deliberately cheap and fail-fast: a VNet-internal registry is unreachable from an
+    operator shell, and a fleet scan must not pay that timeout once per app -- the first
+    failure marks the host dead for the rest of the run."""
+    if not image:
+        return ""
+    if image in _IMG_PORT_CACHE:
+        return _IMG_PORT_CACHE[image]
+    host, repo, reference = _parse_image_ref(image)
+    if not host or host in _REGISTRY_DEAD:
+        return ""
+    port = ""
+    try:
+        raw = _registry_get(host, f"/v2/{repo}/manifests/{reference}", user, pwd,
+                            accept=_MANIFEST_ACCEPT)
+        man = json.loads(raw) if raw else None
+        # multi-arch index -> pick the linux/amd64 child manifest
+        if isinstance(man, dict) and man.get("manifests"):
+            pick = next((m for m in man["manifests"]
+                         if (m.get("platform") or {}).get("os") == "linux"
+                         and (m.get("platform") or {}).get("architecture") == "amd64"),
+                        man["manifests"][0])
+            raw = _registry_get(host, f"/v2/{repo}/manifests/{pick['digest']}", user, pwd,
+                                accept=_MANIFEST_ACCEPT)
+            man = json.loads(raw) if raw else None
+        digest = ((man or {}).get("config") or {}).get("digest")
+        if digest:
+            blob = _registry_get(host, f"/v2/{repo}/blobs/{digest}", user, pwd)
+            cfg = (json.loads(blob).get("config") or {}) if blob else {}
+            exposed = cfg.get("ExposedPorts") or {}
+            ports = sorted({int(k.split("/")[0]) for k in exposed
+                            if k.split("/")[0].isdigit()})
+            if ports:
+                port = str(ports[0])
+    except Exception:  # noqa: BLE001 -- best-effort hint, never fatal
+        port = ""
+    _IMG_PORT_CACHE[image] = port
+    return port
+
+
+def detect_target_port(app, settings, image="", reg_user="", reg_pwd=""):
     """Determine the container's listening port without asking the operator.
-    Returns (port_str, source) — source in {websites_port, container_log, ""}.
+    Returns (port_str, source) — source in
+    {websites_port, image_manifest, arm_log, container_log, ""}.
 
     Order:
       1. WEBSITES_PORT app setting (authoritative when the owner set it)
-      2. The platform's own detection parsed out of the container log — the
+      2. The image's ExposedPorts, read from the registry — non-invasive (no restart,
+         no logging, no SCM), but a hint: EXPOSE is the author's intent, and an app
+         honouring $PORT may bind elsewhere. Hence it ranks below WEBSITES_PORT.
+      3. The platform's own detection parsed out of the container log — the
          `docker run -p <host>:<container>` line is what App Service itself resolved for
          the legacy DOCKER| app, so it is ground truth. Read over ARM first (works when
          SCM/Kudu is IP-restricted), then via Kudu.
@@ -426,6 +574,13 @@ def detect_target_port(app, settings):
     wp = (settings or {}).get("WEBSITES_PORT")
     if wp and str(wp).strip().isdigit():
         return str(wp).strip(), "websites_port"
+    # The image's own ExposedPorts. Tried before the log because it is completely
+    # non-invasive: no logging to enable, no restart, no SCM. Unreachable (VNet-internal)
+    # registries fail fast and are not retried for the rest of the run.
+    if image:
+        ep = _image_exposed_port(image, reg_user, reg_pwd)
+        if ep:
+            return ep, "image_manifest"
     # ARM-plane container logs: goes through management.azure.com, NOT the SCM site, so it
     # still works when Kudu/SCM is IP-restricted (the common enterprise case).
     # IMPORTANT: the response concatenates several log files, including the SCM/Kudu
@@ -471,14 +626,33 @@ def _conversion_risks(r, settings):
         # neither yields a port.
         if not r.get("target_port"):
             risks.append(("port", "block",
-                          "container port could not be detected (no WEBSITES_PORT and the "
-                          "container log has no port line) — it would default to 80 and "
-                          "mis-route a non-80 app. Pass --target-port <n> or "
-                          "--default-target-port <n> for the fleet."))
+                          "container port UNKNOWN — all three sources came up empty: no "
+                          "WEBSITES_PORT app setting, the image manifest was unreadable "
+                          "(private/VNet-internal registry, or no EXPOSE), and the platform "
+                          "container log has no port line (logging off, or no recent "
+                          "container start). Converting anyway would default to 80 and "
+                          "mis-route a non-80 app, so this app is skipped.\n"
+                          "         Resolve with ONE of:\n"
+                          "           (a) ask the app team which port the process binds, then "
+                          "pass --target-port <n>  [recommended];\n"
+                          "           (b) set WEBSITES_PORT=<n> on the app — it is read "
+                          "directly and is the authoritative source;\n"
+                          "           (c) --default-target-port <n> to apply one port across "
+                          "a fleet of same-shaped apps.\n"
+                          "         Deliberately NOT automated: discovering the port from logs "
+                          "needs container logging enabled plus a restart of a healthy app, "
+                          "which can take minutes and is a worse trade than one question."))
+        elif r.get("target_port_source") == "image_manifest":
+            risks.append(("port", "warn",
+                          f"container port {r['target_port']} taken from the image's EXPOSE "
+                          f"(no WEBSITES_PORT set). EXPOSE is the image author's intent — if "
+                          f"the app honours $PORT it may bind elsewhere. Confirm, or override "
+                          f"with --target-port."))
         elif r.get("target_port_source") in ("arm_log", "container_log"):
             risks.append(("port", "info",
                           f"container port {r['target_port']} auto-detected from the platform's "
-                          f"own container log (no WEBSITES_PORT set)."))
+                          f"own container log (no WEBSITES_PORT set) — this is what App Service "
+                          f"itself resolved for the running app, so it is ground truth."))
         # R3 — private-registry pull credentials carried onto the main container. If we
         # cannot carry usable credentials the converted app CANNOT PULL ITS IMAGE and goes
         # down, so this blocks rather than warns.
@@ -618,7 +792,8 @@ def render_sidecar_report(records, fmt="txt"):
     for r in sorted(containers, key=lambda x: (x["sidecar_status"], x["name"])):
         sc = r.get("sidecar", {})
         _p = sc.get('target_port') or '?'
-        _ps = {'websites_port': 'cfg', 'arm_log': 'log', 'container_log': 'log'}.get(sc.get('target_port_source'), '')
+        _ps = {'websites_port': 'cfg', 'image_manifest': 'img',
+           'arm_log': 'log', 'container_log': 'log'}.get(sc.get('target_port_source'), '')
         lines.append(f"{r['sidecar_status']:17} {sc.get('container_mode',''):13} "
                      f"{sc.get('technology_hint','') or '?':8} {(_p + ('(' + _ps + ')' if _ps else '')):11} "
                      f"{sc.get('sku_tier','') or '?':10} {r['subscription_name']}/{r['name']}")

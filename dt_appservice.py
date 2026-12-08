@@ -75,7 +75,7 @@ def _assess(code_apps, container_apps, args):
         for a in sorted(container_apps, key=lambda x: x["name"]):
             sc = a.get("sidecar", {})
             port = sc.get("target_port") or "?"
-            src = {"websites_port": "cfg", "arm_log": "log", "container_log": "log"}.get(sc.get("target_port_source"), "")
+            src = {"websites_port": "cfg", "image_manifest": "img", "arm_log": "log", "container_log": "log"}.get(sc.get("target_port_source"), "")
             lines.append(f"  {a.get('sidecar_status',''):17} {sc.get('container_mode',''):13} "
                          f"{sc.get('technology_hint','') or '?':8} "
                          f"{(port + ('(' + src + ')' if src else '')):11} "

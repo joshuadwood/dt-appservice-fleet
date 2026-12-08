@@ -57,8 +57,54 @@ secret to materialize. Supply the credential instead with `--resolve-kv-creds`,
 
 ### `targetPort` becomes mandatory
 Classic mode auto-detects the port from the image's `EXPOSE`. `sitecontainers` requires
-an explicit `targetPort`; guessing (e.g. 80) mis-routes the startup probe. Let the tool
-auto-detect (`WEBSITES_PORT` → ARM container log) or pass `--target-port`.
+an explicit `targetPort`; guessing (e.g. 80) mis-routes the startup probe.
+
+The tool resolves it in this order, and the `assess` PORT column names the winner:
+
+| # | Source | Shown as | Trust |
+|---|---|---|---|
+| 1 | `--target-port` (explicit) | — | operator's word |
+| 2 | `WEBSITES_PORT` app setting | `8000(cfg)` | authoritative — the owner set it |
+| 3 | Image `ExposedPorts` (registry manifest) | `80(img)` | **hint** — raises a `warn` |
+| 4 | Platform container log (`docker run -p host:container`) | `8000(log)` | ground truth — what App Service itself resolved |
+| 5 | `--default-target-port` (fleet fallback) | — | operator's word |
+
+Notes on each:
+
+- **Source 3 is free and non-invasive** — no restart, no logging to enable, no SCM. It is
+  read straight from the registry using the credentials already carried for the pull.
+  It is only a *hint* though: `EXPOSE` records the image author's intent, and an app that
+  honours `$PORT` may bind elsewhere. It is therefore ranked below `WEBSITES_PORT` and
+  reported as a `warn`, not silently accepted. Plenty of real images declare nothing at
+  all — `tiangolo/uvicorn-gunicorn-fastapi` has no `ExposedPorts` whatsoever.
+  A VNet-internal registry is unreachable from an operator shell, so this source fails
+  there; the first failure marks that registry host dead for the rest of the run so a
+  fleet scan does not pay the timeout once per app.
+- **Source 4 strips `*_scm_docker.log` sections first.** The ARM container-log response
+  concatenates several files including Kudu's own, which listens on **8181** under
+  `/opt/Kudu`. Parsing that would silently mis-route the app — worse than reporting
+  "unknown". See §0.
+
+### When the port is genuinely unknown, the app is skipped — by design
+
+If all sources come up empty, the conversion raises a **`block`** and the app is left
+untouched. It is not converted on a guess.
+
+Resolve with one of:
+
+1. **Ask the app team which port the process binds, then `--target-port <n>`** — fastest
+   and most reliable.
+2. **Set `WEBSITES_PORT=<n>` on the app** — read directly, and useful anyway.
+3. **`--default-target-port <n>`** — one port across a fleet of same-shaped apps.
+
+**Why discovering the port is deliberately not automated.** The log-based source needs
+container logging enabled *and* a container restart. On an app that has never logged,
+that means mutating config and restarting a healthy production app purely to learn a
+number — before knowing whether the probe will even work. In a locked-down tenant every
+failure mode applies at once: SCM returns 403, the log comes back empty, and when it does
+populate it is contaminated with Kudu's output or is weeks stale. Recycles were measured
+at up to ~4.5 minutes. Trading a restart of a healthy app for a question the operator can
+answer in one message is a bad deal, so the tool asks instead.
 
 ### `WEBSITES_PORT` is a new constraint, not a safe default
 Adding it **pins** the port. If the app previously relied on auto-detection, setting the
