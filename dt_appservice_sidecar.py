@@ -669,9 +669,17 @@ def _conversion_risks(r, settings):
             risks.append(("registry", "block",
                           f"private registry but pull credentials cannot be carried: {why}. "
                           f"Converting would make the main container fail to pull "
-                          f"(forbidden/unauthorized) and take the app down. Use "
-                          f"--registry-user/--registry-password, or switch the app to "
-                          f"managed-identity pull, before converting."))
+                          f"(forbidden/unauthorized) and take the app down.\n"
+                          f"         Resolve with ONE of:\n"
+                          f"           (a) --resolve-kv-creds  [recommended] — reads this app's OWN "
+                          f"DOCKER_REGISTRY_SERVER_* settings and resolves each Key Vault reference "
+                          f"with your az identity, so a fleet whose apps use different vaults needs "
+                          f"no per-app flags;\n"
+                          f"           (b) --registry-creds-file FILE (JSON: registryUser / "
+                          f"registryPassword) when your identity cannot read the vault;\n"
+                          f"           (c) --registry-user/--registry-password for a single app;\n"
+                          f"           (d) switch the app to managed-identity pull "
+                          f"(acrUseManagedIdentityCreds), which a sitecontainer resolves natively."))
         elif r.get("registry_private"):
             risks.append(("registry", "warn",
                           "private registry — pull credentials are carried to the main "
@@ -688,6 +696,15 @@ def _conversion_risks(r, settings):
         risks.append(("iac", "info",
                       "if ARM/Bicep/Terraform manages this app, re-applying its template "
                       "reverts it to DOCKER| mode."))
+    # Shared storage: /home must be shared or the main container cannot see the agent the
+    # bootstrapper wrote. Reported as a risk (not only as the needs-storage status) because
+    # for a legacy app the needs-conversion status wins and would otherwise hide this.
+    if r.get("app_service_storage") != "true":
+        risks.append(("storage", "warn",
+                      f"WEBSITES_ENABLE_APP_SERVICE_STORAGE={r.get('app_service_storage')} — /home "
+                      f"is NOT shared between containers, so the main container cannot see the "
+                      f"agent the bootstrapper writes. The deploy must set it: pass "
+                      f"--enable-storage (it is restored on uninstall)."))
     # Technology fallback: an opaque image name means no runtime hint, so the bootstrapper
     # pulls ALL code modules — slower and more restart-race-prone.
     if not r.get("technology_hint"):

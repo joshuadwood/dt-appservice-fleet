@@ -48,43 +48,159 @@ def route_of(rec):
 
 # ------------------------------------------------------------------- assess
 
-def _assess(code_apps, container_apps, args):
-    lines = ["DT Fleet — unified readiness", "=" * 72]
-    lines.append(f"{len(code_apps)} code app(s) -> code path; "
-                 f"{len(container_apps)} container app(s) -> sidecar path")
-    lines.append("")
+def _assess(code_apps, container_apps, skipped, args):
+    """Readable readiness report.
+
+    Design note: the per-app rows carry only short risk CODES, and every long
+    explanation is printed ONCE in a trailing legend keyed by that code. On a real
+    fleet the same five paragraphs (port / registry / tech / alwayson / storage)
+    otherwise repeat for every app and bury the one line that differs.
+    """
+    W = 72
+    out = ["DT Fleet — unified readiness", "=" * W]
+    out.append(f"{len(code_apps)} code app(s) -> code path; "
+               f"{len(container_apps)} container app(s) -> sidecar path; "
+               f"{len(skipped)} skipped")
+
+    # (code, severity) -> {message: [app labels]}. Keyed on severity too: the same code
+    # can be a block on one app and a benign warn on another (registry creds, typically),
+    # and collapsing those would mark healthy apps as blocked.
+    legend = {}
+    _rank = {"info": 0, "warn": 1, "block": 2}
+
+    def _note(code, sev, msg, label, scope="container"):
+        legend.setdefault((code, sev), {}).setdefault(msg, []).append((label, scope))
+
     if code_apps:
         core.enrich_parallel(code_apps)
-        lines.append("CODE (startup-command / LD_PRELOAD path)")
-        lines.append("-" * 50)
+        out += ["", "CODE (startup-command / LD_PRELOAD path)", "-" * W]
+        out.append(f"  {'':2} {'STATE':17} {'RUNTIME':16} APP")
         for a in sorted(code_apps, key=lambda x: x["name"]):
-            state = "instrumented" if a.get("dt_instrumented") else "not-instrumented"
-            cmd = a.get("startup_command") or "(Oryx auto-detect)"
-            lines.append(f"  {a['runtime']:14} {state:16} {a['subscription_name']}/{a['name']}")
-            lines.append(f"  {'':14} startup: {cmd}")
+            inst = bool(a.get("dt_instrumented"))
+            cmd = a.get("startup_command") or ""
+            label = f"{a['subscription_name']}/{a['name']}"
+            out.append(f"  {'✓' if inst else '•':2} "
+                       f"{('instrumented' if inst else 'not-instrumented'):17} "
+                       f"{(a.get('runtime') or '?'):16} {label}")
+            # The DT wrapper is ~400 chars; printed in full it buries every other row.
+            if not cmd:
+                shown = "(Oryx auto-detect)"
+            elif "liboneagentproc.so" in cmd or "dt-oneagent-install" in cmd:
+                shown = "(DT wrapper — original command preserved inside)"
+            else:
+                shown = cmd if len(cmd) <= 88 else cmd[:85] + "..."
+            out.append(f"  {'':2} {'':17} startup: {shown}")
+            if not cmd:
+                _note("oryx", "warn",  # noqa: E128
+                      "no startup command — the app relies on Oryx's implicit default. "
+                      "Instrumenting SETS a startup command, so the deploy must either "
+                      "discover the real one (--discover-start-cmd) or keep Oryx in charge "
+                      "(--preserve-oryx), or the app will not start.", label)
+
     if container_apps:
         workers = max(1, args.parallel) if core.USE_REST else 1
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             list(ex.map(lambda a: side.sidecar_readiness(a, args.sidecar_name), container_apps))
-        lines.append("")
-        lines.append("CONTAINER (sidecar path)")
-        lines.append("-" * 50)
-        # Same columns as `dt_appservice_sidecar.py assess` — PORT (+ where it came from)
-        # and TECH are what decide whether --target-port / --technology are needed.
-        lines.append(f"  {'STATUS':17} {'MODE':13} {'TECH':8} {'PORT':11} {'SKU':10} APP")
+        out += ["", "CONTAINER (sidecar path)", "-" * W]
+        out.append(f"  {'':2} {'STATUS':17} {'MODE':14} {'TECH':6} {'PORT':11} {'SKU':10} APP")
         for a in sorted(container_apps, key=lambda x: x["name"]):
-            sc = a.get("sidecar", {})
+            sc = a.get("sidecar", {}) or {}
+            label = f"{a['subscription_name']}/{a['name']}"
             port = sc.get("target_port") or "?"
-            src = {"websites_port": "cfg", "image_manifest": "img", "arm_log": "log", "container_log": "log"}.get(sc.get("target_port_source"), "")
-            lines.append(f"  {a.get('sidecar_status',''):17} {sc.get('container_mode',''):13} "
-                         f"{sc.get('technology_hint','') or '?':8} "
-                         f"{(port + ('(' + src + ')' if src else '')):11} "
-                         f"{sc.get('sku_tier','') or '?':10} {a['subscription_name']}/{a['name']}")
-            lines.append(f"  {'':17} -> {a.get('sidecar_reason','')}")
-            for code, sev, msg in sc.get("conversion_risks", []):
-                mark = {"block": "✗ BLOCK", "warn": "! warn", "info": "· info"}.get(sev, sev)
-                lines.append(f"  {'':17}    {mark} [{code}] {msg}")
-    print("\n" + "\n".join(lines))
+            src = {"websites_port": "cfg", "image_manifest": "img",
+                   "arm_log": "log", "container_log": "log"}.get(sc.get("target_port_source"), "")
+            risks = sc.get("conversion_risks", []) or []
+            blocks = [c for c, sv, _ in risks if sv == "block"]
+            warns = [c for c, sv, _ in risks if sv == "warn"]
+            infos = [c for c, sv, _ in risks if sv == "info"]
+            glyph = ("✗" if blocks else
+                     "✓" if a.get("sidecar_status") == "instrumented" else
+                     "→" if a.get("deployable_sidecar") else "•")
+            out.append(f"  {glyph:2} {(a.get('sidecar_status') or '?'):17} "
+                       f"{(sc.get('container_mode') or '?'):14} "
+                       f"{(sc.get('technology_hint') or '?'):6} "
+                       f"{(port + ('(' + src + ')' if src else '')):11} "
+                       f"{(sc.get('sku_tier') or '?'):10} {label}")
+            # The prose reason is identical for every app in a status, so it goes in the
+            # legend; its trailing "[...]" extras (egress, slots, App Insights) do too.
+            reason = a.get("sidecar_reason", "") or ""
+            head, _, extras = reason.partition("  [")
+            if head.strip():
+                _note("status:" + (a.get("sidecar_status") or "?"), "status",
+                      head.strip(), label)
+            for ex in [x.strip() for x in extras.rstrip("]").split(";") if x.strip()]:
+                _note("notes", "info", ex, label)
+                if "notes" not in infos:
+                    infos.append("notes")
+            if blocks:
+                out.append(f"  {'':2} BLOCKED by: {', '.join(blocks)}")
+            if warns:
+                out.append(f"  {'':2} warn: {', '.join(warns)}")
+            if infos:
+                out.append(f"  {'':2} info: {', '.join(infos)}")
+            for code, sv, msg in risks:
+                _note(code, sv, msg, label)
+
+    if skipped:
+        out += ["", "SKIPPED (on neither path)", "-" * W]
+        for a in sorted(skipped, key=lambda x: x["name"]):
+            out.append(f"  {'–':2} {a['subscription_name']}/{a['name']}")
+            out.append(f"  {'':2} {a.get('_route_reason', 'no reason recorded')}")
+
+    # ---- summary: the flags this particular fleet needs
+    blocked = [a for a in container_apps
+               if any(sv == "block" for _, sv, _ in (a.get("sidecar", {}) or {}).get("conversion_risks", []) or [])]
+    ready = [a for a in container_apps if a.get("deployable_sidecar") and a not in blocked]
+    out += ["", "SUMMARY", "-" * W]
+    done = [a for a in container_apps if a.get("sidecar_status") == "instrumented"]
+    done += [a for a in code_apps if a.get("dt_instrumented")]
+    out.append(f"  {len(ready)} deployable · {len(blocked)} blocked · "
+               f"{len(done)} already instrumented · {len(skipped)} skipped")
+    need = []
+    if any((a.get("sidecar", {}) or {}).get("container_mode") == "legacy-single" for a in container_apps):
+        need.append("--allow-convert")
+    codes = {c for c, _ in legend}
+    if "storage" in codes:
+        need.append("--enable-storage")
+    if "tech" in codes:
+        need.append("--technology <runtime>")
+    if "port" in codes:
+        need.append("--target-port <n> (per app)")
+    if ("registry", "block") in legend:
+        need.append("--resolve-kv-creds")
+    if "oryx" in codes:
+        need.append("--preserve-oryx or --discover-start-cmd")
+    if need:
+        out.append("  flags this fleet needs:")
+        for n in need:
+            out.append(f"      {n}")
+
+    # ---- legend: each explanation printed once
+    if legend:
+        size = {"code": len(code_apps), "container": len(container_apps)}
+        out += ["", "WHAT THE CODES MEAN (each explained once)", "-" * W]
+        for (code, sev) in sorted((k for k in legend if k[1] != "status"),
+                                  key=lambda k: (-_rank.get(k[1], 0), k[0])):
+            mark = {"block": "✗ BLOCK", "warn": "! warn", "info": "· info"}.get(sev, "")
+            out.append(f"  {mark} [{code}]")
+            for msg, apps in legend[(code, sev)].items():
+                out.append(f"      {msg}")
+                who = sorted(set(a.split("/")[-1] for a, _ in apps))
+                scope = apps[0][1]
+                n = size.get(scope, 0)
+                allof = len(who) == n and n > 1
+                out.append(f"      affects: "
+                           f"{('all %d %s app(s)' % (n, scope)) if allof else ', '.join(who)}")
+        stat = [k for k in legend if k[1] == "status"]
+        if stat:
+            out += ["", "STATUS DETAIL", "-" * W]
+            for k in sorted(stat):
+                out.append(f"  [{k[0].split(':', 1)[1]}]")
+                for msg, apps in legend[k].items():
+                    who = sorted(set(a.split("/")[-1] for a, _ in apps))
+                    out.append(f"      {msg}")
+                    out.append(f"      {', '.join(who)}")
+    print("\n" + "\n".join(out))
 
 
 # ------------------------------------------------------------------- deploy / uninstall / verify
@@ -292,7 +408,7 @@ def main():
         return _run_update(container_apps, args)
 
     if args.action == "assess":
-        _assess(code_apps, container_apps, args)
+        _assess(code_apps, container_apps, skipped, args)
         return
 
     creds = None

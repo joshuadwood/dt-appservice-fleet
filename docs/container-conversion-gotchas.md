@@ -55,6 +55,23 @@ Failed to pull image ... Image pull failed with forbidden or unauthorized.
 secret to materialize. Supply the credential instead with `--resolve-kv-creds`,
 `--registry-creds-file`, or `--registry-user/--registry-password-stdin`.
 
+### Shared storage is invisible until the app is converted
+`sidecar_readiness` records `WEBSITES_ENABLE_APP_SERVICE_STORAGE`, but the status is an
+`elif` chain and `needs-conversion` wins for a legacy app — so `needs-storage` never
+appears, and the operator cannot tell from the status whether `/home` is shared. Without
+a shared `/home` the main container cannot see the agent the bootstrapper wrote, so the
+app comes up **healthy and uninstrumented**.
+
+It is now reported as a `storage` **risk** as well as a status, so it shows regardless of
+which status won. Pass `--enable-storage` on any legacy conversion; it is restored on
+uninstall.
+
+### An app on neither path used to vanish silently
+`assess` routed each app to code / container / skipped and printed only the counts, so a
+skipped app showed as `0 code, 0 container, 1 skipped` with **no reason given** — the
+reason was computed and discarded. Skipped apps are now listed with their reason
+(Windows, Function App, no OneAgent mapping for the runtime, standalone container).
+
 ### `targetPort` becomes mandatory
 Classic mode auto-detects the port from the image's `EXPOSE`. `sitecontainers` requires
 an explicit `targetPort`; guessing (e.g. 80) mis-routes the startup probe.

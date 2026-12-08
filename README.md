@@ -64,6 +64,27 @@ python3 dt_appservice.py deploy --subscription prod --rest --yes --leave-startup
     --verify --rollback-on-fail
 ```
 
+### Reading the assess report
+
+`assess` never mutates. The report has four parts:
+
+| Part | What it tells you |
+|---|---|
+| **CODE** / **CONTAINER** rows | one line per app: verdict glyph, status, mode, tech, port (+ source), SKU |
+| **SKIPPED** | apps on **neither** path, each with the reason (Windows, Function App, no runtime mapping) |
+| **SUMMARY** | `N deployable · N blocked · N skipped`, then the exact flags this fleet needs |
+| **WHAT THE CODES MEAN** | every explanation, printed **once**, with `affects:` listing the apps |
+
+Row glyphs: `✓` instrumented · `→` deployable · `✗` blocked (a preflight refuses it; the
+app is left untouched) · `•` needs a config change first · `–` skipped.
+
+The rows carry only short risk **codes** (`port`, `registry`, `storage`, `tech`,
+`alwayson`, …); the paragraph for each lives in the legend. On a fleet of any size the
+same five explanations otherwise repeat per app and bury the one line that differs.
+
+A code can be a block on one app and a benign warn on another — `registry` typically is —
+so the legend keys on **code + severity**, and a healthy app is never listed under a BLOCK.
+
 Every flag of both paths is accepted; each app consumes only the ones relevant to its route
 (`--leave-startup-command`/`--preserve-oryx`/`--start-app-cmd` for code; `--allow-convert`/
 `--enable-storage`/`--technology`/`--oneagent-version`/… for containers). `update` targets

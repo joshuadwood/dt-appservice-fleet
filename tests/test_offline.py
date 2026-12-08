@@ -142,5 +142,86 @@ risks = side._conversion_risks(
 check("WEBSITES_PORT port raises no port risk at all",
       [c for c, sev, _ in risks if c == "port"], [])
 
+print("\n--- storage state must be visible even when needs-conversion wins ---")
+# Regression: the needs-storage STATUS is shadowed by needs-conversion for a legacy app
+# (elif chain), so shared storage has to surface as a risk or it is invisible pre-convert.
+risks = side._conversion_risks(
+    {"container_mode": "legacy-single", "target_port": "8000",
+     "target_port_source": "websites_port", "registry_private": False,
+     "main_image": "reg.io/a/b:1", "vnet": {}, "app_service_storage": "absent"}, {})
+check("storage absent -> warn risk on a legacy app",
+      [(c, sev) for c, sev, _ in risks if c == "storage"], [("storage", "warn")])
+check("storage risk names --enable-storage",
+      any("--enable-storage" in m for c, _, m in risks if c == "storage"), True)
+
+risks = side._conversion_risks(
+    {"container_mode": "legacy-single", "target_port": "8000",
+     "target_port_source": "websites_port", "registry_private": False,
+     "main_image": "reg.io/a/b:1", "vnet": {}, "app_service_storage": "true"}, {})
+check("storage true -> no storage risk", [c for c, _, _ in risks if c == "storage"], [])
+
+print("\n--- the Key Vault registry block must name --resolve-kv-creds ---")
+kvref = "@Microsoft.KeyVault(VaultName=v1;SecretName=s1)"
+risks = side._conversion_risks(
+    {"container_mode": "legacy-single", "target_port": "8000",
+     "target_port_source": "websites_port", "registry_private": True,
+     "registry_kv_ref": True, "main_image": "reg.io/a/b:1", "vnet": {},
+     "app_service_storage": "true"},
+    {"DOCKER_REGISTRY_SERVER_USERNAME": "u", "DOCKER_REGISTRY_SERVER_PASSWORD": kvref})
+reg = [m for c, sev, m in risks if c == "registry" and sev == "block"]
+check("KV-ref registry raises a block", len(reg), 1)
+check("block names --resolve-kv-creds", any("--resolve-kv-creds" in m for m in reg), True)
+check("block still offers the manual fallbacks",
+      all(f in reg[0] for f in ("--registry-creds-file", "--registry-user")), True)
+
+print("\n--- assess report: skipped apps, dedup, severity keying ---")
+import io, contextlib
+uni = importlib.util.spec_from_file_location("dt_unified", ROOT + "/dt_appservice.py")
+U = importlib.util.module_from_spec(uni); uni.loader.exec_module(U)
+U.core.enrich_parallel = lambda apps: None
+U.side.sidecar_readiness = lambda a, n=None: None
+U.core.USE_REST = False
+
+PORTM = "container port UNKNOWN — every source came up empty."
+REGW = "private registry — pull credentials are carried; verify."
+def _regb(v):
+    return f"cannot be carried: vault '{v}'. Use --resolve-kv-creds."
+_base = [("tech", "warn", "no runtime inferred"), ("alwayson", "warn", "alwaysOn=false"),
+         ("restart", "info", "conversion restarts the app")]
+def _ctr(name, port, src, risks, deployable):
+    return {"name": name, "subscription_name": "s", "deployable_sidecar": deployable,
+            "sidecar_status": "needs-conversion",
+            "sidecar_reason": "legacy single-container (DOCKER|)  [VNet egress]",
+            "sidecar": {"container_mode": "legacy-single", "technology_hint": "",
+                        "target_port": port, "target_port_source": src, "sku_tier": "P1V3",
+                        "conversion_risks": risks}}
+ctrs = [_ctr("ok-app", "8000", "websites_port", [("registry", "warn", REGW)] + _base, True),
+        _ctr("noport-app", "", "", [("port", "block", PORTM),
+                                    ("registry", "block", _regb("v2"))] + _base, False),
+        _ctr("nocreds-app", "80", "websites_port",
+             [("registry", "block", _regb("v3"))] + _base, False)]
+skipped = [{"name": "winapp", "subscription_name": "s",
+            "_route_reason": "Windows App Service (this tool targets Linux built-in image)"}]
+
+class _A: parallel = 2; sidecar_name = "dynatrace-bootstrapper"
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    U._assess([], ctrs, skipped, _A())
+rep = buf.getvalue()
+
+check("skipped app is listed (was silently dropped)", "winapp" in rep, True)
+check("skipped app shows WHY", "Windows App Service" in rep, True)
+check("long port message printed exactly once", rep.count(PORTM), 1)
+check("benign registry warn not filed under BLOCK",
+      rep.index("! warn [registry]") > rep.index("✗ BLOCK [registry]"), True)
+check("healthy app not listed under the registry block",
+      "ok-app" not in rep.split("✗ BLOCK [registry]")[1].split("! warn")[0], True)
+check("universal note collapses instead of listing every app",
+      "all 3 container app(s)" in rep, True)
+check("summary names the unblocking flags",
+      all(f in rep for f in ("--allow-convert", "--target-port", "--resolve-kv-creds")), True)
+check("summary counts deployable / blocked / done / skipped",
+      "1 deployable · 2 blocked · 0 already instrumented · 1 skipped" in rep, True)
+
 print(f"\n{'='*52}\n  {PASS} passed, {FAIL} failed\n{'='*52}")
 sys.exit(1 if FAIL else 0)
