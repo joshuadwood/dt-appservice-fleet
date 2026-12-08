@@ -223,5 +223,54 @@ check("summary names the unblocking flags",
 check("summary counts deployable / blocked / done / skipped",
       "1 deployable · 2 blocked · 0 already instrumented · 1 skipped" in rep, True)
 
+print("\n--- a failed --discover-start-cmd must still name --preserve-oryx ---")
+# Regression: the discover branch returned early, so passing the MORE specific flag
+# produced a LESS useful message than passing no flag at all (the --preserve-oryx
+# escape hatch needs neither a command nor SCM, and is the only way out when Kudu 403s).
+fleet = importlib.util.spec_from_file_location("dt_fleet_t", ROOT + "/dt_appservice_fleet.py")
+F = importlib.util.module_from_spec(fleet); fleet.loader.exec_module(F)
+F.discover_start_cmd = lambda app: ("", "could not read app files (SCM/Kudu unreachable) "
+                                        "— pass --start-app-cmd explicitly")
+
+class _Args:
+    start_app_cmd = None; discover_start_cmd = True; preserve_oryx = False
+    dt_include = None; dt_flavor = None; service_name = None
+_app = {"name": "scm-blocked-app", "resource_group": "rg", "subscription_id": "s",
+        "is_function": False, "is_linux": True, "is_container": False,
+        "dt_include": "python", "runtime_family": "PYTHON",
+        "startup_command": "", "app_settings": {}}
+res = F.deploy_one(_app, None, _Args())
+check("still needs-input", res["status"], "needs-input")
+check("names --preserve-oryx (was missing)", "--preserve-oryx" in res["detail"], True)
+check("names --rollback-on-fail alongside it", "--rollback-on-fail" in res["detail"], True)
+check("gives a runtime-specific example", "gunicorn" in res["detail"], True)
+check("still says SCM is the cause", "SCM" in res["detail"], True)
+
+# A runtime Oryx-preserve does NOT cover must not be offered the escape hatch.
+_app2 = dict(_app, dt_include="dotnet", runtime_family="DOTNETCORE")
+res2 = F.deploy_one(_app2, None, _Args())
+check("dotnet is not offered --preserve-oryx", "--preserve-oryx" in res2["detail"], False)
+check("dotnet still gets an example", "dotnet app.dll" in res2["detail"], True)
+
+# With --preserve-oryx the deploy must proceed past resolution, not refuse.
+class _Args2(_Args): preserve_oryx = True
+F.install_agent_and_wrap = lambda *a, **k: {"status": "ok", "detail": "stubbed"}
+try:
+    res3 = F.deploy_one(_app, None, _Args2())
+    check("--preserve-oryx gets past startup-command resolution",
+          res3.get("status") != "needs-input", True)
+except Exception as e:  # noqa: BLE001  (past resolution = reached real work)
+    check("--preserve-oryx gets past startup-command resolution",
+          "needs-input" not in str(e), True)
+
+# Don't suggest a flag the operator just used and was told cannot help.
+F.discover_start_cmd = lambda app: ("", "no discovery for runtime 'dotnet'")
+res4 = F.deploy_one(dict(_app, dt_include="dotnet", runtime_family="DOTNETCORE"), None, _Args())
+check("already-tried flag is not re-suggested", "--discover-start-cmd" in res4["detail"], False)
+
+class _ArgsNo(_Args): discover_start_cmd = False
+res5 = F.deploy_one(dict(_app, dt_include="dotnet", runtime_family="DOTNETCORE"), None, _ArgsNo())
+check("but it IS offered when not yet tried", "--discover-start-cmd" in res5["detail"], True)
+
 print(f"\n{'='*52}\n  {PASS} passed, {FAIL} failed\n{'='*52}")
 sys.exit(1 if FAIL else 0)

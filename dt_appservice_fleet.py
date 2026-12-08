@@ -1452,6 +1452,7 @@ def deploy_one(app, creds, args):
     prior_start = app_settings.get("START_APP_CMD")
     use_oryx = False
     start_cmd = None
+    tried_discovery = None          # (cmd, note) once --discover-start-cmd has run
     if existing and not _looks_instrumented(existing):
         start_cmd = existing
     elif args.start_app_cmd:
@@ -1463,10 +1464,12 @@ def deploy_one(app, creds, args):
         if cmd:
             start_cmd = cmd
             log(f"    [{name}] discovered START_APP_CMD: '{cmd}'  ({note}) — review with --what-if")
-        elif not getattr(args, "preserve_oryx", False):
-            result["status"] = "needs-input"
-            result["detail"] = f"could not discover startup command ({note}); pass --start-app-cmd"
-            return result
+        else:
+            # Fall through rather than returning here. The needs-input builder below is the
+            # only place that mentions --preserve-oryx (the escape hatch that needs neither a
+            # command nor SCM) and a runtime-specific example, so returning early made the
+            # MORE specific flag produce the LESS useful message.
+            tried_discovery = (cmd, note)
     # Oryx-preserving fallback: no command, app relies on the platform's auto-detect, and
     # the runtime is one we trust Oryx to regenerate. The wrapper calls Oryx at boot
     # instead of needing a command. STRONGLY pair with --rollback-on-fail (warned below).
@@ -1481,8 +1484,13 @@ def deploy_one(app, creds, args):
                                  "captured START_APP_CMD (foreign instrumentation); pass "
                                  "--start-app-cmd with the real launch command to adopt it safely")
         else:
-            # Run discovery read-only so the message can show the detected command.
-            suggestion, note = discover_start_cmd(app)
+            # Run discovery read-only so the message can show the detected command —
+            # unless --discover-start-cmd already tried, in which case reuse its result
+            # rather than paying a second (likely blocked) SCM round trip.
+            if tried_discovery is not None:
+                suggestion, note = tried_discovery
+            else:
+                suggestion, note = discover_start_cmd(app)
             example = {"python": "gunicorn --bind=0.0.0.0:8000 app:app",
                        "nodejs": "npm start   (or: node server.js)",
                        "java": "java -jar app.jar", "dotnet": "dotnet app.dll"}.get(app.get("dt_include"), "")
@@ -1499,8 +1507,11 @@ def deploy_one(app, creds, args):
                                      f"so auto-detect can't read the files. Pass --start-app-cmd{eg}, "
                                      f"or run from an SCM-allowed host for --discover-start-cmd.{po}")
             else:
+                # Don't re-suggest --discover-start-cmd to someone who just passed it
+                # and was told it cannot help this app.
+                alt = "" if tried_discovery is not None else " or --discover-start-cmd"
                 result["detail"] = (f"no Startup Command (Oryx default){'; ' + note if note else ''}. "
-                                     f"Pass --start-app-cmd{eg} or --discover-start-cmd.{po}")
+                                     f"Pass --start-app-cmd{eg}{alt}.{po}")
         return result
 
     include = args.dt_include or app["dt_include"]

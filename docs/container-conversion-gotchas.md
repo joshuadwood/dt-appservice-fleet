@@ -66,6 +66,24 @@ It is now reported as a `storage` **risk** as well as a status, so it shows rega
 which status won. Pass `--enable-storage` on any legacy conversion; it is restored on
 uninstall.
 
+### A failed `--discover-start-cmd` hid the only way out
+`deploy_one` resolved the startup command in a chain, and the `--discover-start-cmd`
+branch **returned early** on failure with a bare *"could not discover startup command;
+pass --start-app-cmd"*. The rich builder below it — the only place that names
+`--preserve-oryx` (which needs neither a command nor SCM) and gives a runtime-specific
+example — was never reached. Passing the **more** specific flag therefore produced the
+**less** useful message, on exactly the app where SCM is blocked and `--preserve-oryx`
+is the answer.
+
+It now falls through to the single message builder, reusing what discovery already
+learned instead of paying a second blocked SCM round trip, and it stops suggesting
+`--discover-start-cmd` to someone who just used it.
+
+**Third capability the SCM 403 removes.** In a tenant where `*.scm.azurewebsites.net`
+is IP-restricted, Kudu-based port detection, sidecar log reads, **and** startup-command
+discovery are all unavailable. The workarounds: `--target-port` / image-manifest
+detection, the ARM container-log agent signal, and `--preserve-oryx` respectively.
+
 ### An app on neither path used to vanish silently
 `assess` routed each app to code / container / skipped and printed only the counts, so a
 skipped app showed as `0 code, 0 container, 1 skipped` with **no reason given** — the
