@@ -30,6 +30,7 @@ Credentials (`dtApiEnvUrl`, `dtPaasToken`) are read from `creds.json`.
 | `dt_appservice_fleet.py` | Code path (built-in image) — used directly or via the unified tool. `assess`/`deploy`/`verify`/`uninstall`. |
 | `dt_appservice_sidecar.py` | Sidecar path (containers/BYOC) — used directly or via the unified tool. `assess`/`deploy`/`verify`/`uninstall`/`update`. See [Container apps (sidecar path)](#container-apps-sidecar-path). |
 | `docs/container-conversion-gotchas.md` | **Field gotchas** from a real locked-down conversion — the 230s startup probe, Key Vault reference limits, SCM-blocked diagnostics. Read before converting production apps. |
+| `docs/python-containers-sidecar.md` | **Python containers + the bootstrapper** — verified `dynatrace-bootstrapper` v1.4.3 behaviour: Python *is* supported, `--technology` is a filter (not an enum) that fails silently, and the bootstrapper never self-exits. |
 | `docs/sidecar-validation-runbook.md` (+ `.pdf`) | **Customer-shareable runbook** — deploy + validate the container (sidecar) path, with the agent-log decision tree for "deployed but not showing in Dynatrace". |
 | `provision_demo_apps.sh` | Stand up 4 demo App Services (2 Python, 2 Node — distinct frameworks). |
 | `provision_demo_containers.sh` | Stand up demo **container** Web Apps (sitecontainers + legacy DOCKER\| modes) for the sidecar path. |
@@ -495,7 +496,7 @@ python3 dt_appservice_sidecar.py update    --subscription prod --rest --yes   # 
 Readiness statuses: **sidecar-ready** · **needs-conversion** (legacy `DOCKER|` → pass
 `--allow-convert`) · **needs-storage** (pass `--enable-storage`) · **needs-review**
 (Alpine/musl — pass `--allow-alpine`) · **needs-input** (foreign `LD_PRELOAD`) ·
-**unsupported-runtime** (Python → OTel path, skipped) / **-compose** / **-sku** ·
+**unsupported-compose** / **-sku** ·
 **instrumented**.
 
 ### Key flags
@@ -568,7 +569,17 @@ and is preferred where available.
   old versions accumulate under `/home/dynatrace` (`--prune-old-versions`).
 - **App Insights** auto-instrumentation must be *off*, not merely unconfigured.
 - **VNet-integrated apps** need egress to the image registry and `DT_CONNECTION_POINT`.
-- **Python containers** are out of scope (OTel path, not implemented here).
+- **Python containers ARE supported.** (Earlier versions of this tool skipped them as
+  `unsupported-runtime`; that was a scoping assumption, not a platform limit, and it has
+  been removed. Verified against bootstrapper v1.4.3 — see
+  [Python containers + the sidecar](docs/python-containers-sidecar.md).)
+- **`--technology` is a free-form filter, not an enum.** An unknown value is not rejected:
+  the bootstrapper copies nothing, logs `technology not found`, stays alive, and the app
+  comes up **healthy and uninstrumented**. Valid values: `java dotnet go nodejs php python`.
+  Always pass one — the unfiltered copy is 1455 files vs 298 for a single technology.
+- **The bootstrapper never exits on failure.** If Azure says the sidecar "terminated
+  during site startup", the sidecar was a victim: another container (usually `main`,
+  failing its warm-up probe) cancelled the site startup.
 - **Slow-starting containers get killed at 230s.** Azure's startup probe reports
   *"No listening ports were detected in the container"*, which reads like a port problem
   but is a **timeout** — raise `WEBSITES_CONTAINER_START_TIME_LIMIT` (e.g. 600) before

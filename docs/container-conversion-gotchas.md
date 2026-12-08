@@ -10,6 +10,10 @@ sidecar could attach.
 
 ---
 
+> **See also:** [Python containers + the Dynatrace bootstrapper sidecar](python-containers-sidecar.md)
+> — verified bootstrapper behaviour, the `--technology` silent-failure trap, and why a
+> "sidecar terminated" message usually means the *main* container failed.
+
 ## 0. Read the first error literally
 
 The outage in this case was caused by **Azure's container startup probe timing out**:
@@ -69,6 +73,25 @@ wipes the registry credentials**. Use the targeted command:
 az webapp sitecontainers update -g <rg> -n <app> --container-name main --target-port 8080
 ```
 
+### A failing sidecar takes the **whole site** down
+In `sitecontainers` mode **every** container must start. If the bootstrapper exits,
+Azure cancels the entire site startup — the main container is killed too:
+
+```
+Site container: <app>_dynatrace-bootstrapper terminated during site startup.
+LastError: ContainerStartupFailure
+State: Stopping, Action: CancellingStartup
+```
+
+This is a real availability trade-off versus the code path, where a failed agent
+install leaves the app running (fail-open). **Converting adds a dependency that can
+take a healthy app offline.** Always pair with `--verify --rollback-on-fail`.
+
+Note what the platform log *does* prove: lines like `Pulling image: index.docker.io/
+dynatrace/dynatrace-codemodules:<tag>` followed by `successfully created and is running`
+mean egress and the image pull are **fine** — the exit happened afterwards, in the
+bootstrapper itself.
+
 ### "Repair instance" / "Replace instance" is never the fix
 It cold-starts **every app on that instance** and re-runs the same failing probe.
 
@@ -92,7 +115,14 @@ app"* when the app is already classic — that error **confirms** a revert worke
 ## 3. Locked-down environments (SCM / Kudu IP-restricted)
 
 These all return **403 Ip Forbidden**: `az webapp log tail`, `az webapp log download`,
-Kudu VFS reads (agent files, `package.json` discovery), Kudu command API.
+Kudu VFS reads (agent files, `package.json` discovery), Kudu command API, and
+**`az webapp sitecontainers log`** (it calls `<app>.scm.azurewebsites.net/api/
+sitecontainers/<name>/logs`).
+
+> ⚠️ That last one matters: the bootstrapper's **own stdout — the only place that says
+> *why* it exited — is unreachable**. In an SCM-restricted tenant, sidecar
+> troubleshooting is effectively blind. Validate the conversion recipe in an
+> environment where you can read that log *before* rolling out here.
 
 **Workaround — read container logs over ARM** (goes via `management.azure.com`, not SCM):
 
@@ -132,10 +162,48 @@ Known false signals:
   which looks like success at the ARM layer.
 - Query Dynatrace by **app name**: `azure.app_service_name:<app>` — not resource group or
   subscription.
+- **HTTP 403 is not a health signal.** On an IP-restricted app the platform rejects you
+  before routing to a container, so `curl` returns 403 whether the app is healthy or
+  dead. (503 *does* mean no healthy container.) Use the container log, or metrics —
+  which work regardless of the allowlist:
+  ```bash
+  az monitor metrics list --resource "$(az webapp show -g $RG -n $APP --query id -o tsv)" \
+    --metric Http2xx Http5xx --aggregation Total --interval PT5M --offset 30m -o table
+  ```
+- **The ARM container log lags**, sometimes by weeks. *Absence* of a recent start event
+  does **not** mean the app did not start — cross-check `state` and metrics.
 
 ---
 
-## 5. Process
+## 5. Recovering a site Azure has stopped
+
+After repeated container startup failures Azure **stops the site**
+(*"Failed to start site. Revert by stopping site."*). Critically:
+
+> **`az webapp restart` is a no-op on a stopped site.** You must `az webapp start`.
+
+A rollback can therefore restore a perfectly good config and still leave the app down.
+(The toolkit had this bug; `uninstall` now checks state and issues `start` when stopped.)
+
+Recovery order:
+
+```bash
+az webapp config show -g $RG -n $APP --query linuxFxVersion -o tsv   # back to DOCKER|… ?
+az webapp sitecontainers list -g $RG -n $APP -o table                # bootstrapper gone?
+az webapp config appsettings list -g $RG -n $APP \
+  --query "[?name=='LD_PRELOAD'||starts_with(name,'DT_')].{n:name,v:value}" -o table
+az webapp start -g $RG -n $APP
+```
+
+A **leftover `LD_PRELOAD`** pointing at a now-deleted `.so` will stop every process in
+the container — check for it before concluding the image or platform is at fault.
+
+Expect recovery to be **slow**: a cold image pull after the churn can take minutes even
+on an app that normally boots in ~3s. Don't judge too early (see §0).
+
+---
+
+## 6. Process
 
 - **Line continuations.** A missing `\` silently splits the command and drops trailing
   flags — twice this cost us `--verify --rollback-on-fail`, i.e. the safety net. PowerShell

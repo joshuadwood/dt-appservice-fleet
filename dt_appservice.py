@@ -20,6 +20,8 @@ the flags relevant to its route.
 """
 import argparse
 import concurrent.futures
+
+_EXIT = {"code": 0}
 import os
 
 import dt_appservice_fleet as core
@@ -231,6 +233,8 @@ def build_parser():
     p.add_argument("--technology"); p.add_argument("--technology-map")
     p.add_argument("--network-zone")
     p.add_argument("--sidecar-wait", type=int, default=180); p.add_argument("--no-sidecar-wait", action="store_true")
+    p.add_argument("--sidecar-debug", action="store_true", help="add --debug to the bootstrapper startUpCommand so its own errors reach the container log")
+    p.add_argument("--postflight-wait", type=int, default=60, help="seconds after the final restart before checking whether the sidecar killed the site")
     p.add_argument("--enable-storage", action="store_true"); p.add_argument("--allow-alpine", action="store_true")
     p.add_argument("--disable-app-insights", action="store_true")
     p.add_argument("--allow-convert", action="store_true"); p.add_argument("--revert-conversion", action="store_true")
@@ -323,6 +327,39 @@ def main():
     ok = sum(1 for _, x in code_res + ctr_res
              if x["status"] in ("deployed", "uninstalled", "would-deploy", "would-uninstall"))
     log(f"\n[done] {args.action}: {ok}/{len(code_res) + len(ctr_res)} ok")
+
+    # ---- Failures are never summarised away. A sidecar that exits takes the whole site
+    # ---- down, so these get their own block, the evidence, and a non-zero exit code.
+    bad = [(a, x) for a, x in code_res + ctr_res
+           if x["status"] in ("sidecar-failed", "error", "needs-input")]
+    if bad:
+        hard = [t for t in bad if t[1]["status"] == "sidecar-failed"]
+        log("")
+        log("=" * 78, err=True)
+        log(f"  {len(bad)} APP(S) DID NOT SUCCEED"
+            + (f" — {len(hard)} WITH THE SITE POSSIBLY DOWN" if hard else ""), err=True)
+        log("=" * 78, err=True)
+        for a, x in bad:
+            st = x["status"].upper()
+            log(f"  [{st}] {a['name']}  ({a.get('resource_group','?')})", err=True)
+            log(f"      {x.get('detail','')}", err=True)
+            if x.get("site_state"):
+                log(f"      site state: {x['site_state']}", err=True)
+            for ln in (x.get("evidence") or [])[:6]:
+                log(f"      | {ln}", err=True)
+        if hard:
+            log("", err=True)
+            log("  These apps were CONVERTED and their sidecar failed. To restore each:", err=True)
+            for a, _ in hard:
+                log(f"    python3 dt_appservice_sidecar.py uninstall --subscription "
+                    f"{a['subscription_id']} --app-service-name {a['name']} --rest --yes "
+                    f"--revert-conversion", err=True)
+            log("  Then confirm it is RUNNING (a stopped site ignores restart):", err=True)
+            for a, _ in hard:
+                log(f"    az webapp start -g {a.get('resource_group')} -n {a['name']} "
+                    f"--subscription {a['subscription_id']}", err=True)
+        log("=" * 78, err=True)
+        _EXIT["code"] = 1
     if args.ntfy_topic:
         core.notify(args.ntfy_topic, f"DT Fleet (unified) — {args.action}", f"{ok} ok.", tags="white_check_mark")
 
@@ -347,3 +384,6 @@ def _run_update(container_apps, args):
 
 if __name__ == "__main__":
     main()
+    # Non-zero exit when any app failed, so CI/automation cannot mistake a run that
+    # took an app offline for a clean one.
+    raise SystemExit(_EXIT["code"])

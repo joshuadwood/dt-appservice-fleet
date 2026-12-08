@@ -461,6 +461,23 @@ def arm_set_startup(app, cmd):
         raise RuntimeError("ARM config/web PATCH failed")
 
 
+def arm_ensure_running(app):
+    """Restart the app — but if Azure has STOPPED the site (it does this after repeated
+    container startup failures: "Failed to start site. Revert by stopping site."), a
+    restart is a no-op and the app stays down. Detect that and issue start instead."""
+    state = ""
+    site = arm_resource("GET", app["id"], subscription=app.get("subscription_id"))
+    if isinstance(site, dict):
+        state = (site.get("properties", {}) or {}).get("state", "") or ""
+    if state.lower() == "stopped":
+        log(f"    [{app['name']}] site is STOPPED — issuing start (restart would be a no-op)")
+        if _arm_call("POST", f"{ARM}{app['id']}/start?api-version={ARM_API}",
+                     subscription=app.get("subscription_id")) is None:
+            raise RuntimeError("ARM start failed")
+        return
+    arm_restart(app)
+
+
 def arm_restart(app):
     if _arm_call("POST", f"{ARM}{app['id']}/restart?api-version={ARM_API}",
                  subscription=app.get("subscription_id")) is None:
@@ -1883,10 +1900,35 @@ def purge_agent_home(app):
         log(f"    [{name}] purge: SCM/Kudu unreachable — agent files REMAIN under "
             f"/home/dynatrace (delete them from the portal/SSH if required)", err=True)
         return False
+    # Stop the app first. Files under /home/dynatrace are held open by the running app
+    # (LD_PRELOAD keeps the .so mapped), so `rm -rf` fails PART WAY THROUGH and can leave
+    # /home/dynatrace/oneagent/active as a DIRECTORY instead of a symlink. The bootstrapper
+    # then refuses every future deployment with "OneAgent `active` is not a symlink".
+    # Observed 2026-12-07. Stopping the app releases the handles and makes the purge atomic.
+    stopped = False
+    try:
+        if _arm_call("POST", f"{ARM}{app['id']}/stop?api-version={ARM_API}",
+                     subscription=app.get("subscription_id")) is not None:
+            stopped = True
+            log(f"    [{name}] purge: app stopped (releases the mapped agent .so)")
+            time.sleep(10)
+    except Exception as e:  # noqa: BLE001
+        vlog(f"[{name}] purge: stop failed ({type(e).__name__}); purging anyway")
+
     res = kudu_command(app, "rm -rf /home/dynatrace && echo PURGED")
     ok = "PURGED" in str(res.get("Output", ""))
-    log(f"    [{name}] purge /home/dynatrace: {'done' if ok else 'FAILED: ' + str(res)[:90]}",
+    if not ok:
+        # Partial delete is worse than none: make sure a stale 'active' cannot poison
+        # future deploys, even if some version dirs survive.
+        kudu_command(app, "rm -rf /home/dynatrace/oneagent/active && echo CLEANED")
+    log(f"    [{name}] purge /home/dynatrace: {'done' if ok else 'PARTIAL: ' + str(res)[:90]}",
         err=not ok)
+    if not ok:
+        log(f"    [{name}] purge: removed the 'active' symlink/dir so a later deploy is "
+            f"not blocked by corrupt state", err=True)
+    if stopped:
+        arm_ensure_running(app)
+        log(f"    [{name}] purge: app started again")
     return ok
 
 

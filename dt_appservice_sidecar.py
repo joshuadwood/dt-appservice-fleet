@@ -15,7 +15,7 @@ dt_appservice_fleet as a library. A given app is either startup-command-instrume
 
 Scope (this build = Phase 1, DISCOVERY): `assess` reports per-container-app sidecar
 readiness. deploy/verify/uninstall/update are defined but gated as not-yet-implemented
-(Phases 2-3). Python-runtime containers are reported `unsupported-runtime` and skipped
+(Phases 2-3). Python containers ARE supported (verified against bootstrapper v1.4.3)
 (they belong on the OTel path, which this tool does not implement). Function Apps,
 Windows, and code/core apps are out of scope and ignored.
 """
@@ -520,6 +520,17 @@ def _conversion_risks(r, settings):
         risks.append(("tech", "warn",
                       "no runtime inferred from the image name — bootstrapper would download "
                       "ALL code modules (slow); pass --technology or --technology-map"))
+    # Always On off: Azure unloads an idle site, and a restart does NOT start its
+    # containers — they start on the first HTTP request. The bootstrapper therefore does
+    # not run until traffic arrives, and an unattended deploy can leave the app healthy
+    # but uninstrumented. The tool sends a warm-up request, but the agent also unloads
+    # again whenever traffic stops, so Always On is the durable fix.
+    if r.get("always_on") is False:
+        risks.append(("alwayson", "warn",
+                      "alwaysOn=false — an idle site does not start on restart (only on an "
+                      "HTTP request), so the agent unloads whenever traffic stops. The deploy "
+                      "sends a warm-up request; for durable instrumentation set "
+                      "`az webapp config set --always-on true`."))
     # R5 — SKU headroom: conversion adds a sidecar alongside the main on the same plan
     if r.get("sku_small"):
         risks.append(("sku", "warn",
@@ -537,8 +548,6 @@ def classify_sidecar_status(app, r):
         return "not-container", "not a container app (out of scope for the sidecar path)", False
     if r["container_mode"] == "compose":
         return "unsupported-compose", "Docker Compose multi-container — unsupported by sidecars", False
-    if r["technology_hint"] == "python":
-        return "unsupported-runtime", "Python container — use the OTel path (not this tool)", False
     if r["sku_unsupported"]:
         return "unsupported-sku", f"SKU '{r['sku_tier']}' does not support sidecars (needs Basic+)", False
     if r["foreign_ld_preload"]:
@@ -670,10 +679,38 @@ def _sidecar_image(version, registry):
     return f"{registry or SIDECAR_IMAGE_BASE}:{version}"
 
 
-def _sidecar_startup(tech):
+# Technologies the codemodules image actually ships, verified from the published tag
+# suffixes on docker.io/dynatrace/dynatrace-codemodules (…-python, …-java, …).
+# This matters because --technology is a FREE-FORM FILTER, not an enum: an unknown value
+# is NOT rejected. The bootstrapper logs "technology not found", copies nothing, reports
+# "OneAgent deployment has failed" -- and then STAYS ALIVE because of --keep-alive. The
+# site comes up perfectly healthy and completely uninstrumented. Verified 2026-12-07
+# against bootstrapper v1.4.3 / codemodules 1.337.92.
+KNOWN_TECHNOLOGIES = {"java", "dotnet", "go", "nodejs", "php", "python"}
+
+
+def validate_technology(tech):
+    """Return a list of unknown technology tokens in a --technology value."""
+    if not tech or tech == "all":
+        return []
+    return [t for t in (x.strip() for x in tech.split(",")) if t and t not in KNOWN_TECHNOLOGIES]
+
+
+def _sidecar_startup(tech, debug=False):
+    """Build the bootstrapper's startUpCommand.
+
+    Verified against dynatrace-bootstrapper 1.337.92 (`serverless --help`):
+      --keep-alive  REQUIRED; without it the process exits after deploying and Azure
+                    treats the sidecar as crashed, cancelling the whole site startup.
+      --technology  free-form comma-separated FILTER, not an enum. An unknown value is
+                    not rejected -- it simply matches no files, so the agent never lands
+                    and the app comes up silently uninstrumented.
+      --debug       verbose logging; the only way to see why a deploy failed."""
     cmd = "serverless --keep-alive --target /home/dynatrace/"
     if tech and tech != "all":
         cmd += f" --technology={tech}"
+    if debug:
+        cmd += " --debug"
     return cmd
 
 
@@ -683,9 +720,16 @@ def _effective_tech(app, args, warn=False):
     /home mount — slow enough that a restart can race it and leave the app uninstrumented.
     Warn when we land on it so the operator can pin the runtime."""
     if args.technology:
+        bad = validate_technology(args.technology)
+        if bad and warn:
+            log(f"    [{app['name']}] !! --technology='{args.technology}' contains unknown "
+                f"token(s) {bad}. The bootstrapper does NOT reject these: it copies nothing, "
+                f"logs 'technology not found', and KEEPS RUNNING — the app starts healthy and "
+                f"completely UNINSTRUMENTED. Valid: "
+                f"{', '.join(sorted(KNOWN_TECHNOLOGIES))}.", err=True)
         return args.technology
     hint = app.get("sidecar", {}).get("technology_hint")
-    if hint and hint != "python":
+    if hint:
         return hint
     if warn:
         img = app.get("sidecar", {}).get("main_image", "") or "(unknown image)"
@@ -908,6 +952,23 @@ def _agent_laid_down(app):
         return False
 
 
+def _warm_up(app, tries=2):
+    """Send a request to the app's public URL to FORCE its containers to start.
+
+    With `alwaysOn=false` -- the default on new App Services, and very common on
+    Basic/Standard plans -- Azure unloads an idle site and `az webapp restart` does NOT
+    bring the containers up. They start on the first incoming HTTP request. Verified
+    2026-12-07: a restart at 23:10:44 left the bootstrapper unstarted; it ran at 23:22:27,
+    the moment traffic first arrived.
+
+    Without this, the wait for the agent times out on every Always-On-off app and the
+    deploy either fails or (previously) silently proceeded uninstrumented."""
+    try:
+        core.app_http_ok(app, tries=tries, delay=5)
+    except Exception as e:  # noqa: BLE001 — warm-up is best effort, never fatal
+        vlog(f"[{app.get('name')}] warm-up request failed: {type(e).__name__}")
+
+
 def _wait_sidecar(app, args):
     """Wait until the bootstrapper has actually laid down the agent on /home (not a blind
     sleep — the download to SMB-mounted /home can far exceed a fixed guess, and restarting
@@ -919,6 +980,11 @@ def _wait_sidecar(app, args):
         log(f"    [{name}] (SCM unreadable — waiting {args.sidecar_wait}s blind, verify will confirm)")
         time.sleep(args.sidecar_wait)
         return None
+    always_on = bool(app.get("sidecar", {}).get("always_on"))
+    if not always_on:
+        log(f"    [{name}] alwaysOn=false — sending a warm-up request so the containers "
+            f"actually start (a restart alone will not start an idle site)")
+    _warm_up(app)
     deadline = args.sidecar_wait
     waited = 0
     while waited < deadline:
@@ -928,10 +994,143 @@ def _wait_sidecar(app, args):
         step = min(15, deadline - waited)
         time.sleep(step)
         waited += step
+        if not always_on and waited % 60 < 15:
+            _warm_up(app, tries=1)   # keep an Always-On-off site awake while we wait
     log(f"    [{name}] WARNING: agent not yet on /home after {deadline}s "
         f"(bootstrapper slow — try a larger --sidecar-wait or a specific --technology); "
         f"verify will tell the truth", err=True)
     return False
+
+
+# Platform-log markers that mean the sidecar (or the site) failed to start. These are
+# emitted by Azure's container host, so they are visible over ARM even when SCM is blocked.
+_FAIL_MARKERS = [
+    ("ContainerStartupFailure",            "container did not complete startup"),
+    ("terminated during site startup",     "a site container exited during startup"),
+    # NOTE: "CancellingStartup"/"SiteStartupCancelled" alone is NOT a failure -- Azure
+    # logs it on every ordinary restart ("Site stopped manually or container terminated",
+    # DetailsLevel: WARN). Only treat it as a failure when it carries a real error.
+    ("CancellingStartup",                  "Azure cancelled the site startup"),
+    ("Failed to pull image",               "image pull failed"),
+    ("Image pull failed",                  "image pull failed"),
+    ("ImagePullFailure",                   "image pull failed"),
+    ("did not respond to startup probe",   "startup probe timed out"),
+    ("SiteStartupProbeFailure",            "startup probe failed"),
+]
+
+
+def sidecar_failure_report(app, args, since_marker=None):
+    """Inspect the platform container log for evidence the sidecar failed.
+
+    There are TWO distinct failure classes and they need different handling:
+
+    A. SITE DOWN -- the bootstrapper exited, so Azure cancelled the whole site startup
+       and killed the main container too (sitecontainers is all-or-nothing). Loud and
+       obvious: the app is offline.
+
+    B. SILENT -- the bootstrapper FAILED to deploy the agent but stayed running because
+       of --keep-alive. The site comes up perfectly healthy and entirely uninstrumented.
+       Nothing in Azure's own signals shows a problem. This is the dangerous one, and the
+       only evidence is the bootstrapper's own stdout, e.g. a bad --technology value:
+           {"level":"info", "msg":"technology not found","tech":"pyhton"}
+           {"level":"error","msg":"OneAgent deployment has failed", ...}
+
+    Returns (failed, reason, evidence). `reason` is prefixed SITE-DOWN / UNINSTRUMENTED."""
+    txt = arm_container_logs(app)
+    if not txt:
+        return False, "", []
+
+    sc = (getattr(args, "sidecar_name", "") or "dynatrace-bootstrapper")
+    tail = [ln.strip() for ln in txt.splitlines() if ln.strip()][-500:]
+
+    site_down, silent, evidence = "", "", []
+
+    # VERIFIED 2026-12-07 (bootstrapper v1.4.3): the bootstrapper NEVER self-exits on a
+    # deployment failure -- every failure path still ends in "Running in keep-alive mode".
+    # Therefore "sidecar terminated during site startup" does NOT mean the sidecar is at
+    # fault: Azure tore it down because ANOTHER container (usually main, failing its
+    # warm-up probe) cancelled the site startup. Say so, instead of blaming the sidecar.
+    bootstrapper_alive = any("keep-alive mode" in ln for ln in tail)
+
+    # ---- Class A: Azure platform events ----
+    for ln in tail:
+        low = ln.lower()
+        if ("site stopped manually" in low or "detailslevel: warn" in low) \
+                and "containerstartupfailure" not in low:
+            continue        # ordinary restart chatter, not a failure
+        for marker, human in _FAIL_MARKERS:
+            if marker.lower() in low:
+                evidence.append(ln[:400])
+                if not site_down:
+                    site_down = f"{human} (sidecar '{sc}')" if sc.lower() in low else human
+                break
+
+    # ---- Class B: the bootstrapper's own structured log ----
+    deployed_ok = False
+    for ln in tail:
+        if "OneAgent has been successfully deployed" in ln:
+            deployed_ok = True
+        if "OneAgent deployment has failed" in ln:
+            # Keep a more specific diagnosis (e.g. a bad --technology) if we already have one.
+            if not silent:
+                silent = "bootstrapper could not deploy the agent (app will run UNINSTRUMENTED)"
+            evidence.append(ln[:400])
+        if "is not a symlink" in ln:
+            # A half-completed purge (rm cannot delete files held open by the running
+            # app) can leave /home/dynatrace/oneagent/active as a DIRECTORY. The
+            # bootstrapper then refuses to deploy on every subsequent run, permanently.
+            silent = ("/home/dynatrace/oneagent/active is a DIRECTORY, not a symlink — "
+                      "a previous purge/copy left corrupt state and the bootstrapper will "
+                      "refuse to deploy until it is removed. Fix: stop the app, delete "
+                      "/home/dynatrace, start it, then redeploy "
+                      "(uninstall --purge-agent now does this automatically)")
+            evidence.append(ln[:400])
+        if "technology not found" in ln:
+            m = re.search(r'"tech"\s*:\s*"([^"]*)"', ln)
+            bad = m.group(1) if m else "?"
+            silent = (f"--technology='{bad}' matched no code module "
+                      f"(valid: {', '.join(sorted(KNOWN_TECHNOLOGIES))}) — agent NOT deployed")
+            evidence.append(ln[:400])
+        if '"level":"error"' in ln and ("bootstrapper" in ln or "OneAgent" in ln or "codemodule" in ln.lower()):
+            evidence.append(ln[:400])
+            if not silent:
+                silent = "bootstrapper logged an error"
+
+    # A successful deploy later in the log supersedes an earlier failure (retry/restart).
+    if deployed_ok and silent and not site_down:
+        last_ok = max(i for i, ln in enumerate(tail) if "successfully deployed" in ln)
+        last_bad = max((i for i, ln in enumerate(tail)
+                        if "deployment has failed" in ln or "technology not found" in ln),
+                       default=-1)
+        if last_ok > last_bad:
+            silent, evidence = "", [e for e in evidence if "technology not found" not in e
+                                    and "deployment has failed" not in e]
+
+    reason = ""
+    if site_down:
+        reason = f"SITE-DOWN: {site_down}"
+        if bootstrapper_alive and "terminated during site startup" in " ".join(tail).lower():
+            reason += ("  [NOTE: the bootstrapper reached keep-alive, so it did not fail on "
+                       "its own — Azure cancelled the site startup, most likely because the "
+                       "MAIN container failed its warm-up probe. Check the main container, "
+                       "its target port, and WEBSITES_CONTAINER_START_TIME_LIMIT.]")
+    elif silent:
+        reason = f"UNINSTRUMENTED: {silent}"
+
+    seen, ev = set(), []
+    for h in evidence:
+        k = h[26:]
+        if k not in seen:
+            seen.add(k); ev.append(h)
+    return bool(reason), reason, ev[:12]
+
+
+def sidecar_site_state(app):
+    """'Running' / 'Stopped' / '' — Azure STOPS a site after repeated startup failures."""
+    site = core.arm_resource("GET", app["id"], subscription=app.get("subscription_id"))
+    if isinstance(site, dict):
+        return (site.get("properties", {}) or {}).get("state", "") or ""
+    return ""
 
 
 def sidecar_deploy_one(app, creds, conn, args):
@@ -977,7 +1176,7 @@ def sidecar_deploy_one(app, creds, conn, args):
     version = args._resolved_version
     tech = _effective_tech(app, args, warn=True)
     image = _sidecar_image(version, args.image_registry)
-    startup = _sidecar_startup(tech)
+    startup = _sidecar_startup(tech, getattr(args, 'sidecar_debug', False))
     status = app.get("sidecar_status")
 
     if args.what_if:
@@ -1021,35 +1220,99 @@ def sidecar_deploy_one(app, creds, conn, args):
             token = kv_secret_ref(args.keyvault_ref, name, conn["tenant_token"])
         settings = _dt_settings(app, conn, args, version, tenant_token=token)
         settings.update(extra)
-        log(f"    [{name}] 1/5 writing {len(settings)} DT_* app setting(s) (no LD_PRELOAD yet)...")
+        log(f"    [{name}] 1/6 writing {len(settings)} DT_* app setting(s) (no LD_PRELOAD yet)...")
         core.arm_set_appsettings(app, settings)
 
-        log(f"    [{name}] 2/5 PUT sidecar '{args.sidecar_name}' <- {image}...")
+        log(f"    [{name}] 2/6 PUT sidecar '{args.sidecar_name}' <- {image}...")
         props = {"image": image, "isMain": False, "startUpCommand": startup}
         props.update(_registry_auth_props(args))
         if _sc_call("PUT", app, f"/sitecontainers/{args.sidecar_name}",
                     {"properties": props}) is None:
             raise RuntimeError("sitecontainers PUT failed")
 
-        log(f"    [{name}] 3/6 waiting for bootstrapper to lay down the agent (up to {args.sidecar_wait}s)...")
-        _wait_sidecar(app, args)
+        # A newly-PUT sitecontainer is NOT started by Azure until the site recycles, and
+        # Azure's own lazy recycle takes ~3 minutes. Waiting for the agent before that
+        # restart means waiting for something that cannot happen yet. Measured
+        # 2026-12-07: PUT 23:01:12 -> Azure began pulling the sidecar image at 23:04:28.
+        # Restart explicitly so the bootstrapper starts now, not in three minutes.
+        log(f"    [{name}] 3/6 restart to START the new sidecar (Azure will not run it until the site recycles)...")
+        core.arm_restart(app)
 
-        log(f"    [{name}] 4/6 set LD_PRELOAD...")
+        log(f"    [{name}] 4/6 waiting for bootstrapper to lay down the agent (up to {args.sidecar_wait}s)...")
+        laid = _wait_sidecar(app, args)
+        if laid is False and not getattr(args, "ignore_missing_agent", False):
+            # We COULD read the mount and the agent is not there. Setting LD_PRELOAD now
+            # would point at a file that does not exist: the app would start healthy and
+            # silently uninstrumented. Fail loudly instead of papering over it.
+            failed, reason, evidence = sidecar_failure_report(app, args)
+            raise RuntimeError(
+                f"agent never appeared at /home/dynatrace after {args.sidecar_wait}s"
+                + (f" — {reason}" if reason else
+                   " — no bootstrapper error found in the container log; try --sidecar-debug")
+                + (" | " + " | ".join(evidence[:3]) if evidence else ""))
+
+        log(f"    [{name}] 5/6 set LD_PRELOAD...")
         core.arm_set_appsettings(app, {"LD_PRELOAD": DT_LIB_PATH})
         # Two restarts (per the Dynatrace doc). The agent is written to the SMB-mounted
         # /home by the bootstrapper, which can lag; restart #1 may race it. Restart #2,
         # after a settle window, guarantees the app process preloads the now-present .so.
-        log(f"    [{name}] 5/6 restart #1 + settle {args.restart_wait}s...")
+        log(f"    [{name}] 6/6 restart to run the app under the agent + settle {args.restart_wait}s...")
         core.arm_restart(app)
         if args.parallel > 1:
             time.sleep(args.restart_wait)
         else:
-            core.sleep_with_heartbeat(args.restart_wait, f"[{name}] restart #1")
-        log(f"    [{name}] 6/6 restart #2 (instrument)...")
-        core.arm_restart(app)
+            core.sleep_with_heartbeat(args.restart_wait, f"[{name}] instrument restart")
+
+        # --- POSTFLIGHT: never report success for an app we may have just taken down. ---
+        # A sitecontainers app is all-or-nothing: if the bootstrapper exits, Azure cancels
+        # the whole site startup and kills the main container too. Check before claiming
+        # success, and shout if it failed.
+        settle = max(30, int(getattr(args, "postflight_wait", 60)))
+        log(f"    [{name}] postflight: checking the site actually came back (~{settle}s)...")
+        time.sleep(settle)
+        failed, reason, evidence = sidecar_failure_report(app, args)
+        state = sidecar_site_state(app)
+        if state.lower() == "stopped":
+            failed = True
+            reason = reason or "Azure STOPPED the site after repeated startup failures"
+        elif failed and reason.startswith("SITE-DOWN"):
+            # A startup cancellation during our own restart churn is often transient and
+            # self-heals on the next cold start. The log alone cannot tell "it died" from
+            # "it died once and recovered" -- so ask the app. If it is serving, this was
+            # noise, and reporting a failure here would trigger a needless rollback.
+            if core.app_http_ok(app, tries=3, delay=15):
+                log(f"    [{name}] postflight: saw a startup cancellation in the log, but the "
+                    f"app IS serving — treating as transient, not a failure", err=True)
+                for ln in evidence[:3]:
+                    log(f"    [{name}]   | {ln[:160]}", err=True)
+                failed, reason, evidence = False, "", []
+        if failed:
+            result["status"] = "sidecar-failed"
+            result["detail"] = reason
+            result["evidence"] = evidence
+            result["site_state"] = state
+            log("", err=True)
+            log("  " + "!" * 72, err=True)
+            log(f"  !! SIDECAR FAILURE on {name}", err=True)
+            log(f"  !! {reason}", err=True)
+            log(f"  !! site state: {state or 'unknown'}", err=True)
+            if evidence:
+                log("  !! platform log evidence:", err=True)
+                for ln in evidence:
+                    log(f"  !!    {ln}", err=True)
+            if not getattr(args, "sidecar_debug", False):
+                log("  !! re-run with --sidecar-debug for the bootstrapper's own output", err=True)
+            log(f"  !! RECOVER:  python3 dt_appservice_sidecar.py uninstall "
+                f"--subscription {app['subscription_id']} --app-service-name {name} "
+                f"--rest --yes --revert-conversion", err=True)
+            log("  " + "!" * 72, err=True)
+            log("", err=True)
+            return result
 
         result["status"] = "deployed"
         result["detail"] = f"sidecar {version} tech={tech}"
+        if state:
+            result["site_state"] = state
     except Exception as e:  # noqa: BLE001
         result["status"] = "error"
         result["detail"] = redact(str(e))
@@ -1145,7 +1408,10 @@ def sidecar_uninstall_one(app, args, force_revert=False):
                                                    "appCommandLine": settings.get("DT_FLEET_ORIG_STARTUP", "")}},
                               subscription=app["subscription_id"])
             remove += ["DT_FLEET_ORIG_LINUXFX", "DT_FLEET_ORIG_STARTUP"]
-            reverted = f"; reverted to {orig_fx}"
+            # Microsoft's own `sitecontainers convert --mode docker` removes the container
+            # resources; leave none behind so the app matches its pre-conversion shape.
+            _sc_call("DELETE", app, "/sitecontainers/main")
+            reverted = f"; reverted to {orig_fx} (main sitecontainer removed)"
         log(f"    [{name}] 2/4 removing {len(remove)} setting(s)"
             + (f", restoring {len(restore)}" if restore else "") + "...")
         core.arm_delete_appsettings(app, remove)
@@ -1155,7 +1421,7 @@ def sidecar_uninstall_one(app, args, force_revert=False):
         log(f"    [{name}] 3/4 restart...")
         if getattr(args, "purge_agent", False):
             core.purge_agent_home(app)
-        core.arm_restart(app)
+        core.arm_ensure_running(app)
         pruned = prune_old_versions(app, keep=None) if getattr(args, "prune_old_versions", False) else 0
         tail = (f"; pruned {pruned} version dir(s)" if pruned
                 else " (note: /home/dynatrace agent files remain on shared storage)")
@@ -1395,6 +1661,9 @@ def build_parser():
     p.add_argument("--image-registry", help="override index.docker.io/dynatrace/dynatrace-codemodules with a mirror (e.g. your ACR path)")
     p.add_argument("--registry-auth", default="anonymous",
                    help="anonymous | system-identity | user-assigned:<clientId> for the sidecar image pull")
+    p.add_argument("--ignore-missing-agent", action="store_true", help="proceed even if the agent never appeared on /home (NOT recommended: the app starts healthy but uninstrumented)")
+    p.add_argument("--sidecar-debug", action="store_true", help="add --debug to the bootstrapper startUpCommand so its own errors reach the container log")
+    p.add_argument("--postflight-wait", type=int, default=60, help="seconds after the final restart before checking whether the sidecar killed the site (default 60)")
     p.add_argument("--sidecar-wait", type=int, default=180, help="seconds to wait for the bootstrapper before LD_PRELOAD+restart")
     p.add_argument("--no-sidecar-wait", action="store_true", help="skip the bootstrap wait and rely on verify")
     p.add_argument("--restart-wait", type=int, default=45, help="seconds to wait after the instrument restart")
